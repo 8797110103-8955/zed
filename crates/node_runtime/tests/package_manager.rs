@@ -816,6 +816,52 @@ fn tools_download_pnpm_with_its_official_installer_when_nothing_is_installed() -
 }
 
 #[test]
+fn exact_package_install_checks_the_installed_manifest() -> Result<()> {
+    isolated(
+        "exact_package_install_checks_the_installed_manifest",
+        false,
+        |root| async move {
+            let tools = root.join("tools");
+            let package_directory = tools.join("node_modules/@scope/tool");
+            fs::create_dir_all(&package_directory)?;
+            let manifest = package_directory.join("package.json");
+            fs::write(&manifest, r#"{"version":"2.9.0"}"#)?;
+            let source = if cfg!(windows) {
+                "@echo off\r\nif \"%1\"==\"--version\" (echo 12.21.0& exit /b 0)\r\necho %* > invocation.txt\r\n"
+            } else {
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 12.21.0; exit 0; fi\necho \"$*\" > invocation.txt\n"
+            };
+            write_executable(&root, "pnpm", source)?;
+            let (_preference, runtime) = runtime(PackageManager::Pnpm);
+            let requested = Version::new(2, 12, 1);
+            let error = runtime
+                .package_manager_install_exact_version(&tools, "@scope/tool", &requested)
+                .await
+                .expect_err("the previously installed version must not satisfy the pin");
+            assert!(error.to_string().contains("found @scope/tool@2.9.0"));
+            let invocation = fs::read_to_string(tools.join("invocation.txt"))?;
+            assert_eq!(
+                invocation
+                    .split_whitespace()
+                    .map(|argument| argument.trim_matches('"'))
+                    .collect::<Vec<_>>(),
+                [
+                    "--ignore-workspace",
+                    "add",
+                    "@scope/tool@2.12.1",
+                    "--save-exact"
+                ]
+            );
+
+            fs::write(manifest, r#"{"version":"2.12.1"}"#)?;
+            runtime
+                .package_manager_install_exact_version(&tools, "@scope/tool", &requested)
+                .await
+        },
+    )
+}
+
+#[test]
 #[ignore = "requires system Node.js, a package manager, and registry access"]
 fn installs_and_queries_tools_with_system_package_manager() -> Result<()> {
     isolated(

@@ -789,21 +789,19 @@ impl ExtensionStore {
     ) -> Result<()> {
         for extension in extensions {
             let task = this.update(cx, |this, cx| {
-                if let Some(installed_extension) =
-                    this.extension_index.extensions.get(&extension.id)
+                let installed = this.extension_index.extensions.get(&extension.id)?;
+                if installed.dev
+                    || !ExtensionSettings::get_global(cx).should_auto_update(&extension.id)
                 {
-                    let installed_version =
-                        Version::from_str(&installed_extension.manifest.version).ok()?;
-                    let latest_version = Version::from_str(&extension.manifest.version).ok()?;
-
-                    if installed_version >= latest_version {
-                        return None;
-                    }
+                    return None;
                 }
-
-                Some(this.upgrade_extension(extension.id, extension.manifest.version, cx))
+                let installed_version = Version::from_str(&installed.manifest.version).ok()?;
+                let available_version = Version::from_str(&extension.manifest.version).ok()?;
+                installed_version
+                    .cmp_precedence(&available_version)
+                    .is_lt()
+                    .then(|| this.upgrade_extension(extension.id, extension.manifest.version, cx))
             })?;
-
             if let Some(task) = task {
                 task.await.log_err();
             }

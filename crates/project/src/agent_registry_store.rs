@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use fs::Fs;
 use futures::{AsyncReadExt, future::join_all};
 use gpui::{
@@ -11,10 +11,12 @@ use gpui::{
     Global, SharedString, Task, TaskExt,
 };
 use http_client::{AsyncBody, HttpClient, StatusCode};
-use serde::Deserialize;
-use settings::Settings as _;
+use node_runtime::PackageManagerRuntime;
+use serde::{Deserialize, Serialize};
+use settings::{Settings as _, SettingsStore};
 use util::ResultExt;
 
+use crate::agent_server_store::{AllAgentServersSettings, RegistryArchiveInstallation};
 use crate::{AgentId, DisableAiSettings};
 
 const REGISTRY_URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
@@ -105,12 +107,15 @@ impl RegistryAgent {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RegistryTargetConfig {
     pub archive: String,
     pub cmd: String,
+    #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default)]
     pub env: HashMap<String, String>,
 }
 
@@ -130,6 +135,10 @@ pub struct AgentRegistryStore {
     fetch_error: Option<SharedString>,
     pending_refresh: Option<Task<()>>,
     last_refresh: Option<Instant>,
+    node_runtime: Option<PackageManagerRuntime>,
+    auto_update_agents: HashSet<String>,
+    updating_agents: HashSet<AgentId>,
+    auto_update_errors: HashMap<AgentId, SharedString>,
 }
 
 impl AgentRegistryStore {
@@ -169,6 +178,94 @@ impl AgentRegistryStore {
             .map(|store| store.0.clone())
     }
 
+    pub fn enable_auto_updates(
+        &mut self,
+        node_runtime: PackageManagerRuntime,
+        cx: &mut Context<Self>,
+    ) {
+        self.node_runtime = Some(node_runtime);
+        self.auto_update_agents = Self::auto_update_settings(cx);
+        cx.observe_global::<SettingsStore>(|this, cx| {
+            let enabled = Self::auto_update_settings(cx);
+            let has_newly_enabled = !enabled.is_subset(&this.auto_update_agents);
+            this.auto_update_agents = enabled;
+            let previous_errors = this.auto_update_errors.len();
+            this.auto_update_errors
+                .retain(|id, _| this.auto_update_agents.contains(id.as_ref()));
+            if this.auto_update_errors.len() != previous_errors {
+                cx.notify();
+            }
+            if has_newly_enabled {
+                this.refresh(cx);
+            }
+        })
+        .detach();
+    }
+
+    fn auto_update_settings(cx: &App) -> HashSet<String> {
+        AllAgentServersSettings::get_global(cx)
+            .iter()
+            .filter(|(_, settings)| settings.should_auto_update())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn auto_update_error(&self, id: &AgentId) -> Option<&SharedString> {
+        self.auto_update_errors.get(id)
+    }
+
+    fn auto_update(&mut self, cx: &mut Context<Self>) {
+        let Some(node_runtime) = &self.node_runtime else {
+            return;
+        };
+        if DisableAiSettings::get_global(cx).disable_ai {
+            return;
+        }
+        for agent in &self.agents {
+            let id = agent.id().clone();
+            if !self.auto_update_agents.contains(id.as_ref())
+                || !agent.supports_current_platform()
+                || !self.updating_agents.insert(id.clone())
+            {
+                continue;
+            }
+            let agent = agent.clone();
+            let node_runtime = node_runtime.clone();
+            let fs = self.fs.clone();
+            let http_client = self.http_client.clone();
+            cx.spawn(async move |this, cx| {
+                let result = match agent {
+                    RegistryAgent::Npx(agent) => {
+                        agent.auto_update(fs.as_ref(), &node_runtime, cx).await
+                    }
+                    RegistryAgent::Binary(agent) => {
+                        agent.auto_update(fs.as_ref(), http_client, cx).await
+                    }
+                };
+                this.update(cx, |this, cx| {
+                    this.updating_agents.remove(&id);
+                    match result {
+                        Ok(()) => {
+                            if this.auto_update_errors.remove(&id).is_some() {
+                                cx.notify();
+                            }
+                        }
+                        Err(error) => {
+                            log::error!("Failed to update {id:?}: {error:#}");
+                            if this.auto_update_agents.contains(id.as_ref()) {
+                                this.auto_update_errors
+                                    .insert(id, format!("{error:#}").into());
+                                cx.notify();
+                            }
+                        }
+                    }
+                })?;
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn init_test_global(cx: &mut App, agents: Vec<RegistryAgent>) -> Entity<Self> {
         let fs: Arc<dyn Fs> = fs::FakeFs::new(cx.background_executor().clone());
@@ -180,6 +277,10 @@ impl AgentRegistryStore {
             fetch_error: None,
             pending_refresh: None,
             last_refresh: None,
+            node_runtime: None,
+            auto_update_agents: HashSet::default(),
+            updating_agents: HashSet::default(),
+            auto_update_errors: HashMap::default(),
         });
         cx.set_global(GlobalAgentRegistryStore(store.clone()));
         store
@@ -254,6 +355,7 @@ impl AgentRegistryStore {
                     Ok(agents) => {
                         this.agents = agents;
                         this.fetch_error = None;
+                        this.auto_update(cx);
                     }
                     Err(error) => {
                         this.fetch_error = Some(SharedString::from(format!("{error:#}")));
@@ -290,6 +392,10 @@ impl AgentRegistryStore {
             fetch_error: None,
             pending_refresh: None,
             last_refresh: None,
+            node_runtime: None,
+            auto_update_agents: HashSet::default(),
+            updating_agents: HashSet::default(),
+            auto_update_errors: HashMap::default(),
         };
 
         store.load_cached_registry(fs, store.http_client.clone(), cx);
@@ -325,8 +431,10 @@ impl AgentRegistryStore {
                 build_registry_agents(fs, http_client, index, bytes, false, &executor).await?;
 
             this.update(cx, |this, cx| {
-                this.agents = agents;
-                cx.notify();
+                if this.agents.is_empty() {
+                    this.agents = agents;
+                    cx.notify();
+                }
             })?;
 
             Ok(())
@@ -377,6 +485,9 @@ async fn build_registry_agents(
 
     let cache_path = cache_dir.join("registry.json");
     if update_cache {
+        remember_installed_archives(fs.as_ref(), &cache_path)
+            .await
+            .log_err();
         fs.write(&cache_path, &raw_body).await?;
     }
 
@@ -414,27 +525,13 @@ async fn build_registry_agents(
                 return None;
             }
 
-            let mut targets = HashMap::default();
-            for (platform, target) in binary.iter() {
-                targets.insert(
-                    platform.clone(),
-                    RegistryTargetConfig {
-                        archive: target.archive.clone(),
-                        cmd: target.cmd.clone(),
-                        args: target.args.clone(),
-                        sha256: target.sha256.clone(),
-                        env: target.env.clone(),
-                    },
-                );
-            }
-
             let supports_current_platform = current_platform_keys
                 .iter()
-                .any(|platform_key| targets.contains_key(*platform_key));
+                .any(|platform_key| binary.contains_key(*platform_key));
 
             Some(RegistryBinaryAgent {
                 metadata: metadata.clone(),
-                targets,
+                targets: binary.clone(),
                 supports_current_platform,
             })
         });
@@ -463,6 +560,27 @@ async fn build_registry_agents(
     }
 
     Ok(agents)
+}
+
+async fn remember_installed_archives(fs: &dyn Fs, cache_path: &Path) -> Result<()> {
+    if !fs.is_file(cache_path).await {
+        return Ok(());
+    }
+    let index: RegistryIndex = serde_json::from_slice(&fs.load_bytes(cache_path).await?)?;
+    let platform_keys = current_platform_keys().await;
+    for entry in index.agents {
+        if let Some(target) = entry
+            .distribution
+            .binary
+            .as_ref()
+            .and_then(|targets| platform_keys.iter().find_map(|key| targets.get(*key)))
+        {
+            RegistryArchiveInstallation::remember(fs, &entry.id, &entry.version, target)
+                .await
+                .log_err();
+        }
+    }
+    Ok(())
 }
 
 async fn resolve_icon_paths(
@@ -653,21 +771,9 @@ struct RegistryEntry {
 #[derive(Deserialize)]
 struct RegistryDistribution {
     #[serde(default)]
-    binary: Option<HashMap<String, RegistryBinaryTarget>>,
+    binary: Option<HashMap<String, RegistryTargetConfig>>,
     #[serde(default)]
     npx: Option<RegistryNpxDistribution>,
-}
-
-#[derive(Deserialize)]
-struct RegistryBinaryTarget {
-    archive: String,
-    cmd: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    sha256: Option<String>,
-    #[serde(default)]
-    env: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]

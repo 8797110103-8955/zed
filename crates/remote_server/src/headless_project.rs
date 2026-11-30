@@ -240,7 +240,10 @@ impl HeadlessProject {
             lsp_store
         });
 
-        AgentRegistryStore::init_global(cx, fs.clone(), http_client.clone());
+        AgentRegistryStore::init_global(cx, fs.clone(), http_client.clone())
+            .update(cx, |registry, cx| {
+                registry.enable_auto_updates(node_runtime.clone(), cx)
+            });
 
         let agent_server_store = cx.new(|cx| {
             let mut agent_server_store = AgentServerStore::local(

@@ -594,6 +594,28 @@ impl PackageManagerRuntime {
         Ok(())
     }
 
+    pub async fn package_manager_install_exact_version(
+        &self,
+        directory: &Path,
+        package: &str,
+        version: &Version,
+    ) -> Result<()> {
+        let spec = format!("{package}@{version}");
+        self.run_package_manager_subcommand(Some(directory), "install", &[&spec, "--save-exact"])
+            .await?;
+
+        let installed_version = self
+            .package_manager_installed_version(directory, package)
+            .await
+            .with_context(|| format!("reading installed version of {package} in {directory:?}"))?
+            .with_context(|| format!("missing package.json for {spec} in {directory:?}"))?;
+        ensure!(
+            installed_version == *version,
+            "Expected {spec} in {directory:?}, found {package}@{installed_version}"
+        );
+        Ok(())
+    }
+
     pub async fn package_manager_install_latest_packages(
         &self,
         directory: &Path,

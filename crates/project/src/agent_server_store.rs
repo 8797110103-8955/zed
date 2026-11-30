@@ -23,15 +23,17 @@ use rpc::{AnyProtoClient, TypedEnvelope, proto};
 use schemars::JsonSchema;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use settings::{AgentConfigOptionValue, RegisterSetting, SettingsStore, update_settings_file};
+use settings::{
+    AgentConfigOptionValue, RegisterSetting, Settings as _, SettingsStore, update_settings_file,
+};
 use sha2::{Digest, Sha256};
 use url::Url;
 use util::{ResultExt as _, debug_panic};
 
 use crate::ProjectEnvironment;
 use crate::agent_registry_store::{
-    AgentRegistryStore, RegistryAgent, RegistryNpxAgent, RegistryNpxPackageUpdated,
-    RegistryTargetConfig,
+    AgentRegistryStore, RegistryAgent, RegistryBinaryAgent, RegistryNpxAgent,
+    RegistryNpxPackageUpdated, RegistryTargetConfig,
 };
 
 use crate::worktree_store::WorktreeStore;
@@ -290,6 +292,7 @@ impl AgentServerStore {
                 registry_id.to_string(),
                 settings.unwrap_or_else(|| settings::CustomAgentServerSettings::Registry {
                     package_version: None,
+                    auto_update: None,
                     default_mode: None,
                     env: Default::default(),
                     default_config_options: HashMap::default(),
@@ -432,11 +435,7 @@ impl AgentServerStore {
                         ),
                     );
                 }
-                CustomAgentServerSettings::Registry {
-                    env,
-                    package_version,
-                    ..
-                } => {
+                CustomAgentServerSettings::Registry { env, .. } => {
                     let Some(agent) = registry_agents_by_id.get(name) else {
                         if registry_store.is_some() {
                             log::debug!("Registry agent '{}' not found in ACP registry", name);
@@ -463,10 +462,9 @@ impl AgentServerStore {
                                         http_client: http_client.clone(),
                                         node_runtime: node_runtime.clone(),
                                         project_environment: project_environment.clone(),
-                                        installation_dir: paths::external_agents_dir()
-                                            .join("registry")
-                                            .join(sanitize_path_component(name)),
+                                        installation_dir: registry_archive_dir(name),
                                         version: agent.metadata.version.clone(),
+                                        auto_update: settings.should_auto_update(),
                                         targets: agent.targets.clone(),
                                         env: env.clone(),
                                         new_version_available_tx: None,
@@ -489,11 +487,7 @@ impl AgentServerStore {
                                         project_environment: project_environment.clone(),
                                         registry_id: Arc::from(name.as_str()),
                                         version: agent.metadata.version.clone(),
-                                        package: package_with_version(
-                                            agent.package.as_ref(),
-                                            package_version.as_deref(),
-                                        )
-                                        .into(),
+                                        package: agent.package.clone(),
                                         args: agent.args.clone(),
                                         distribution_env: agent.env.clone(),
                                         settings_env: env.clone(),
@@ -524,7 +518,11 @@ impl AgentServerStore {
                 continue;
             };
 
-            if new_version != &old_version {
+            if new_version != &old_version
+                && new_settings
+                    .get(name.as_ref())
+                    .is_some_and(CustomAgentServerSettings::should_auto_update)
+            {
                 if let Some(mut tx) = new_version_available_tx {
                     tx.send(Some(new_version.to_string())).ok();
                 }
@@ -560,6 +558,92 @@ impl AgentServerStore {
             AgentServerStoreState::Local { node_runtime, .. } => Some(node_runtime.clone()),
             _ => None,
         }
+    }
+
+    pub fn install_registry_npx_version(
+        &self,
+        id: String,
+        version: Version,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let AgentServerStoreState::Local {
+            fs,
+            node_runtime,
+            project_environment,
+            ..
+        } = &self.state
+        else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "package manager is unavailable in this workspace"
+            )));
+        };
+        let Some(RegistryAgent::Npx(agent)) = AgentRegistryStore::try_global(cx)
+            .and_then(|store| store.read(cx).agent(&AgentId::new(id.clone())))
+        else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "Registry agent {id} has no npm package"
+            )));
+        };
+        let package = agent.package.clone();
+        let node_runtime = project_environment
+            .read(cx)
+            .default_directory(cx)
+            .map(|directory| node_runtime.for_project(directory))
+            .unwrap_or_else(|| node_runtime.clone());
+        let fs = fs.clone();
+        cx.spawn(async move |_, cx| {
+            let install_dir = npx_install_dir(&id);
+            let install_lock = npx_install_lock(&install_dir);
+            let install_guard = install_lock.lock().await;
+            let result = async {
+                anyhow::ensure!(
+                    !cx.update(|cx| matches!(
+                        AllAgentServersSettings::get_global(cx).get(&id),
+                        Some(CustomAgentServerSettings::Custom { .. })
+                    )),
+                    "Agent {id} is configured as a custom agent"
+                );
+                let version = version.to_string();
+                prepare_npx_agent(
+                    fs.as_ref(),
+                    &node_runtime,
+                    &install_dir,
+                    &package,
+                    Some(&version),
+                )
+                .await?;
+                let completion = cx.update(|cx| {
+                    settings::update_settings_file_with_completion(fs, cx, move |settings, _| {
+                        let agent_servers = settings.agent_servers.get_or_insert_default();
+                        let agent = agent_servers.entry(id).or_insert_with(|| {
+                            settings::CustomAgentServerSettings::Registry {
+                                package_version: None,
+                                auto_update: None,
+                                default_mode: None,
+                                env: Default::default(),
+                                default_config_options: Default::default(),
+                                favorite_config_option_values: Default::default(),
+                            }
+                        });
+                        if let settings::CustomAgentServerSettings::Registry {
+                            package_version,
+                            auto_update,
+                            ..
+                        } = agent
+                        {
+                            *package_version = Some(version);
+                            *auto_update = Some(false);
+                        }
+                    })
+                });
+                completion.await??;
+                Ok(())
+            }
+            .await;
+            drop(install_guard);
+            notify_registry_npx_package_updated(cx);
+            result
+        })
     }
 
     pub fn local(
@@ -1399,6 +1483,230 @@ async fn stale_archive_cache_entries(
     Ok(stale)
 }
 
+fn registry_archive_dir(id: &str) -> PathBuf {
+    paths::external_agents_dir()
+        .join("registry")
+        .join(sanitize_path_component(id))
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RegistryArchiveInstallation {
+    version: String,
+    target: RegistryTargetConfig,
+}
+
+impl RegistryArchiveInstallation {
+    async fn for_platform(
+        version: &str,
+        targets: &HashMap<String, RegistryTargetConfig>,
+    ) -> Result<Self> {
+        let platform_keys = crate::agent_registry_store::current_platform_keys().await;
+        let target = platform_keys
+            .iter()
+            .find_map(|platform| targets.get(*platform))
+            .with_context(|| {
+                format!(
+                    "no target specified for platform '{}'. Available platforms: {}",
+                    platform_keys.join("' or '"),
+                    targets.keys().join(", ")
+                )
+            })?;
+        Ok(Self {
+            version: version.to_owned(),
+            target: target.clone(),
+        })
+    }
+
+    pub(crate) async fn remember(
+        fs: &dyn Fs,
+        id: &str,
+        version: &str,
+        target: &RegistryTargetConfig,
+    ) -> Result<()> {
+        let directory = registry_archive_dir(id);
+        let installation = Self {
+            version: version.to_owned(),
+            target: target.clone(),
+        };
+        if fs.is_dir(&installation.version_directory(&directory)).await
+            && !fs.is_file(&directory.join("installed.json")).await
+        {
+            let _installation_lock = fs
+                .lock_file(
+                    &directory.join(INSTALLATION_LOCK_FILE_NAME),
+                    FileLockKind::Exclusive,
+                )
+                .await?;
+            if !fs.is_file(&directory.join("installed.json")).await {
+                installation.save(fs, &directory).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn load(fs: &dyn Fs, directory: &Path) -> Result<Option<Self>> {
+        let manifest = directory.join("installed.json");
+        if !fs.is_file(&manifest).await {
+            return Ok(None);
+        }
+        let installation: Self = serde_json::from_str(&fs.load(&manifest).await?)?;
+        Ok(fs
+            .is_dir(&installation.version_directory(directory))
+            .await
+            .then_some(installation))
+    }
+
+    async fn save(&self, fs: &dyn Fs, directory: &Path) -> Result<()> {
+        fs.atomic_write(
+            directory.join("installed.json"),
+            serde_json::to_string(self)?,
+        )
+        .await
+    }
+
+    fn version_directory(&self, directory: &Path) -> PathBuf {
+        versioned_archive_cache_dir(
+            directory,
+            Some(&self.version),
+            &self.target.archive,
+            self.target.sha256.as_deref(),
+        )
+    }
+
+    fn relative_command(&self) -> Result<Option<&str>> {
+        let command = self.target.cmd.as_str();
+        if command == "node" {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            !command.contains(".."),
+            "command path cannot contain '..': {command}"
+        );
+        Ok(Some(
+            command
+                .strip_prefix("./")
+                .or_else(|| command.strip_prefix(".\\"))
+                .context("command must be relative (start with './')")?,
+        ))
+    }
+
+    async fn install(
+        &self,
+        fs: &dyn Fs,
+        http_client: Arc<dyn HttpClient>,
+        directory: &Path,
+        mut loading_status: Option<watch::Sender<Option<String>>>,
+        cx: &AsyncApp,
+    ) -> Result<(PathBuf, Option<AgentInstallationLease>)> {
+        let command = self.relative_command()?;
+        fs.create_dir(directory).await?;
+        let version_dir = self.version_directory(directory);
+        // Acquire a lease before checking the cache so cleanup cannot remove the
+        // version while we prepare to start the agent.
+        let lease = AgentInstallationLease::acquire(fs, &version_dir)
+            .await
+            .log_err();
+        let _installation_lock = fs
+            .lock_file(
+                &directory.join(INSTALLATION_LOCK_FILE_NAME),
+                FileLockKind::Exclusive,
+            )
+            .await
+            .log_err();
+        if !fs.is_dir(&version_dir).await {
+            if let Some(loading_status) = loading_status.as_mut()
+                && let Err(error) =
+                    loading_status.send(Some(format!("Installing {}…", self.version)))
+            {
+                log::debug!("Agent installation status no longer has a receiver: {error}");
+            }
+
+            let archive = &self.target.archive;
+            let sha256 = match &self.target.sha256 {
+                Some(sha256) => Some(sha256.clone()),
+                None => github_release_asset_sha256(archive, http_client.clone()).await,
+            };
+            let executor = cx.background_executor();
+            match registry_archive_kind_for_url(archive)? {
+                RegistryArchiveKind::Archive(asset_kind) => {
+                    github_releases::download_server_binary(
+                        executor,
+                        http_client,
+                        archive,
+                        sha256.as_deref(),
+                        &version_dir,
+                        asset_kind,
+                    )
+                    .await?;
+                }
+                RegistryArchiveKind::RawBinary { file_name } => {
+                    github_releases::download_server_raw_binary(
+                        executor,
+                        http_client,
+                        archive,
+                        sha256.as_deref(),
+                        &version_dir,
+                        &file_name,
+                    )
+                    .await?;
+                }
+            }
+        }
+        if let Some(command) = command {
+            let path = version_dir.join(command);
+            anyhow::ensure!(
+                fs.is_file(&path).await,
+                "Missing command {} after extraction",
+                path.display()
+            );
+        }
+        let installed = Self::load(fs, directory).await?;
+        if !installed
+            .is_some_and(|installed| archive_version_is_newer(&installed.version, &self.version))
+        {
+            self.save(fs, directory).await?;
+        }
+        Ok((version_dir, lease))
+    }
+}
+
+fn archive_version_is_newer(installed: &str, available: &str) -> bool {
+    Version::parse(installed)
+        .ok()
+        .zip(Version::parse(available).ok())
+        .is_some_and(|(installed, available)| installed.cmp_precedence(&available).is_gt())
+}
+
+impl RegistryBinaryAgent {
+    pub(crate) async fn auto_update(
+        &self,
+        fs: &dyn Fs,
+        http_client: Arc<dyn HttpClient>,
+        cx: &AsyncApp,
+    ) -> Result<()> {
+        let directory = registry_archive_dir(self.metadata.id.as_ref());
+        let Some(installed) = RegistryArchiveInstallation::load(fs, &directory).await? else {
+            return Ok(());
+        };
+        let Ok(available) = Version::parse(&self.metadata.version) else {
+            return Ok(());
+        };
+        if let Ok(installed_version) = Version::parse(&installed.version)
+            && installed_version.cmp_precedence(&available).is_lt()
+        {
+            let installation =
+                RegistryArchiveInstallation::for_platform(&self.metadata.version, &self.targets)
+                    .await?;
+            if registry_agent_auto_updates(self.metadata.id.as_ref(), cx) {
+                installation
+                    .install(fs, http_client, &directory, None, cx)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct LocalRegistryArchiveAgent {
     fs: Arc<dyn Fs>,
     http_client: Arc<dyn HttpClient>,
@@ -1406,6 +1714,7 @@ struct LocalRegistryArchiveAgent {
     project_environment: Entity<ProjectEnvironment>,
     installation_dir: PathBuf,
     version: SharedString,
+    auto_update: bool,
     targets: HashMap<String, RegistryTargetConfig>,
     env: HashMap<String, String>,
     new_version_available_tx: Option<watch::Sender<Option<String>>>,
@@ -1447,6 +1756,7 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
         let targets = self.targets.clone();
         let settings_env = self.env.clone();
         let version = self.version.clone();
+        let auto_update = self.auto_update;
         let loading_status_tx = self.loading_status_tx.take();
 
         cx.spawn(async move |cx| {
@@ -1457,128 +1767,46 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                 .await
                 .unwrap_or_default();
 
-            let dir = installation_dir;
-            fs.create_dir(&dir).await?;
-
-            let platform_keys = crate::agent_registry_store::current_platform_keys().await;
-            anyhow::ensure!(!platform_keys.is_empty(), "unsupported platform");
-            let target_config = platform_keys
-                .iter()
-                .find_map(|platform_key| targets.get(*platform_key))
-                .with_context(|| {
-                    format!(
-                        "no target specified for platform '{}'. Available platforms: {}",
-                        platform_keys.join("' or '"),
-                        targets.keys().join(", ")
-                    )
-                })?;
-
-            env.extend(target_config.env.clone());
+            let desired = RegistryArchiveInstallation::for_platform(&version, &targets).await?;
+            let installed =
+                RegistryArchiveInstallation::load(fs.as_ref(), &installation_dir).await?;
+            let installation = installed
+                .filter(|installed| {
+                    !auto_update || archive_version_is_newer(&installed.version, &desired.version)
+                })
+                .unwrap_or(desired);
+            let (version_dir, installation_lease) = installation
+                .install(
+                    fs.as_ref(),
+                    http_client,
+                    &installation_dir,
+                    loading_status_tx,
+                    cx,
+                )
+                .await?;
+            let cmd_path = match installation.relative_command()? {
+                Some(command) => version_dir.join(command),
+                None => node_runtime.binary_path().await?,
+            };
+            env.extend(installation.target.env);
             env.extend(extra_env);
             env.extend(settings_env);
 
-            let archive_url = &target_config.archive;
-            let version_dir = versioned_archive_cache_dir(
-                &dir,
-                Some(version.as_ref()),
-                archive_url,
-                target_config.sha256.as_deref(),
-            );
-
-            // Taken before looking for the installation, so that a cleanup in another
-            // process can't remove it between this check and the agent starting.
-            let installation_lease = AgentInstallationLease::acquire(fs.as_ref(), &version_dir)
-                .await
-                // Not every file system supports locking. The agent still works without
-                // a lease, and cleanup never removes a version it can't lock.
-                .log_err();
-
-            if !fs.is_dir(&version_dir).await {
-                let mut loading_status_tx = loading_status_tx;
-                if let Some(tx) = loading_status_tx.as_mut() {
-                    tx.send(Some(format!("Installing {}…", version.as_ref())))
-                        .ok();
-                }
-
-                // Installing replaces the version directory. If another connection or
-                // Zed process installed this version at the same time, it would remove
-                // the directory that the first agent is already running from.
-                let _installation_lock = fs
-                    .lock_file(
-                        &dir.join(INSTALLATION_LOCK_FILE_NAME),
-                        FileLockKind::Exclusive,
+            cx.background_spawn({
+                let fs = fs.clone();
+                async move {
+                    remove_stale_versioned_archive_cache_dirs(
+                        fs.as_ref(),
+                        &installation_dir,
+                        &version_dir,
                     )
                     .await
                     .log_err();
-                if !fs.is_dir(&version_dir).await {
-                    let sha256 = match &target_config.sha256 {
-                        Some(sha256) => Some(sha256.clone()),
-                        None => github_release_asset_sha256(archive_url, http_client.clone()).await,
-                    };
-
-                    let executor = cx.background_executor();
-                    match registry_archive_kind_for_url(archive_url)? {
-                        RegistryArchiveKind::Archive(asset_kind) => {
-                            github_releases::download_server_binary(
-                                executor,
-                                http_client.clone(),
-                                archive_url,
-                                sha256.as_deref(),
-                                &version_dir,
-                                asset_kind,
-                            )
-                            .await?;
-                        }
-                        RegistryArchiveKind::RawBinary { file_name } => {
-                            github_releases::download_server_raw_binary(
-                                executor,
-                                http_client.clone(),
-                                archive_url,
-                                sha256.as_deref(),
-                                &version_dir,
-                                &file_name,
-                            )
-                            .await?;
-                        }
-                    }
-                }
-            }
-
-            let cmd = &target_config.cmd;
-
-            let cmd_path = if cmd == "node" {
-                node_runtime.binary_path().await?
-            } else {
-                if cmd.contains("..") {
-                    anyhow::bail!("command path cannot contain '..': {}", cmd);
-                }
-
-                if cmd.starts_with("./") || cmd.starts_with(".\\") {
-                    let cmd_path = version_dir.join(&cmd[2..]);
-                    anyhow::ensure!(
-                        fs.is_file(&cmd_path).await,
-                        "Missing command {} after extraction",
-                        cmd_path.to_string_lossy()
-                    );
-                    cmd_path
-                } else {
-                    anyhow::bail!("command must be relative (start with './'): {}", cmd);
-                }
-            };
-
-            cx.background_spawn({
-                let fs = fs.clone();
-                let dir = dir.clone();
-                let version_dir = version_dir.clone();
-                async move {
-                    remove_stale_versioned_archive_cache_dirs(fs.as_ref(), &dir, &version_dir)
-                        .await
-                        .log_err();
                 }
             })
             .detach();
 
-            let mut args = target_config.args.clone();
+            let mut args = installation.target.args;
             args.extend(extra_args);
 
             let command = AgentServerCommand {
@@ -1639,6 +1867,7 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
         let node_runtime = self.node_runtime.clone();
         let project_environment = self.project_environment.downgrade();
         let registry_id = self.registry_id.clone();
+        let version = self.version.clone();
         let package = self.package.clone();
         let args = self.args.clone();
         let distribution_env = self.distribution_env.clone();
@@ -1646,7 +1875,8 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
 
         cx.spawn(async move |cx| {
             let node_runtime = project_environment.read_with(cx, |environment, cx| {
-                environment.default_directory(cx)
+                environment
+                    .default_directory(cx)
                     .map(|directory| node_runtime.for_project(directory))
                     .unwrap_or_else(|| node_runtime.clone())
             })?;
@@ -1662,40 +1892,61 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
             // Every project and connection calls this, and concurrent `npm install`s in the same
             // directory can leave packages half-extracted (e.g. without a package.json).
             let install_lock = npx_install_lock(&install_dir);
-            let _install_guard = install_lock.lock().await;
-
-            let (package_name, package_spec) = bounded_npm_package_spec(&package);
-            let node_modules_dir = install_dir.join("node_modules");
-            let executable = async {
-                fs.create_dir(&install_dir).await?;
-                install_npx_package(&node_runtime, &install_dir, &package_spec).await?;
-                if let Some(incomplete_package_dir) =
-                    find_incomplete_npm_package(fs.as_ref(), &node_modules_dir).await?
-                {
-                    log::warn!(
-                        "npm package at {incomplete_package_dir:?} is missing its package.json, reinstalling {package_name}"
-                    );
-                    fs.remove_dir(
-                        &node_modules_dir,
-                        RemoveOptions {
-                            recursive: true,
-                            ignore_if_not_exists: true,
-                        },
-                    )
-                    .await
-                    .with_context(|| format!("removing {node_modules_dir:?}"))?;
-                    install_npx_package(&node_runtime, &install_dir, &package_spec).await?;
-                }
-                node_runtime::read_package_executable(node_modules_dir, package_name).await
-            }
-            .await;
-            drop(_install_guard);
-
-            cx.update(|cx| {
-                if let Some(registry) = AgentRegistryStore::try_global(cx) {
-                    registry.update(cx, |_, cx| cx.emit(RegistryNpxPackageUpdated));
-                }
+            let install_guard = install_lock.lock().await;
+            // A version picker may have saved a new pin while this launch waited for the lock.
+            let settings = cx.update(|cx| {
+                AllAgentServersSettings::get_global(cx)
+                    .get(registry_id.as_ref())
+                    .cloned()
             });
+            let (auto_update, package_version) = match settings {
+                Some(CustomAgentServerSettings::Registry {
+                    package_version,
+                    auto_update,
+                    ..
+                }) => (
+                    auto_update.unwrap_or(package_version.is_none()),
+                    package_version,
+                ),
+                _ => (true, None),
+            };
+            let modules = install_dir.join("node_modules");
+            let (package_name, _) = split_npm_package_spec(&package);
+            let use_installed = if !auto_update {
+                package_version.is_none()
+                    && fs
+                        .is_file(&modules.join(package_name).join("package.json"))
+                        .await
+            } else if let Some(available) = registry_npm_package_version(&package, &version) {
+                !fs.is_file(&install_dir.join(NPX_UPDATE_PENDING_FILE)).await
+                    && node_runtime
+                        .package_manager_installed_version(&install_dir, package_name)
+                        .await
+                        .log_err()
+                        .flatten()
+                        .is_some_and(|installed| installed.cmp_precedence(&available).is_gt())
+            } else {
+                false
+            };
+            let executable = if use_installed {
+                node_runtime::read_package_executable(modules, package_name).await
+            } else {
+                let package_version = if auto_update {
+                    None
+                } else {
+                    package_version.as_deref()
+                };
+                prepare_npx_agent(
+                    fs.as_ref(),
+                    &node_runtime,
+                    &install_dir,
+                    &package,
+                    package_version,
+                )
+                .await
+            };
+            drop(install_guard);
+            notify_registry_npx_package_updated(cx);
             let executable = executable?;
 
             env.extend(node_runtime::node_command_env());
@@ -1714,7 +1965,9 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
                 env: Some(env),
             };
 
-            Ok(ResolvedAgentServerCommand::without_installation_lease(command))
+            Ok(ResolvedAgentServerCommand::without_installation_lease(
+                command,
+            ))
         })
     }
 
@@ -1737,6 +1990,68 @@ impl RegistryNpxAgent {
             .await
             .with_context(|| format!("reading installed version for {package_name}"))
     }
+
+    pub(crate) async fn auto_update(
+        &self,
+        fs: &dyn Fs,
+        node_runtime: &PackageManagerRuntime,
+        cx: &AsyncApp,
+    ) -> Result<()> {
+        let (package_name, _) = split_npm_package_spec(&self.package);
+        let Some(target) = registry_npm_package_version(&self.package, &self.metadata.version)
+        else {
+            return Ok(());
+        };
+        let install_dir = npx_install_dir(self.metadata.id.as_ref());
+        let install_lock = npx_install_lock(&install_dir);
+        let install_guard = install_lock.lock().await;
+        let pending = install_dir.join(NPX_UPDATE_PENDING_FILE);
+        // An installer can fail after writing the new package.json or removing it.
+        // Keep the last known version until the entire install succeeds.
+        let installed = if fs.is_file(&pending).await {
+            Some(Version::parse(&fs.load(&pending).await?)?)
+        } else {
+            node_runtime
+                .package_manager_installed_version(&install_dir, package_name)
+                .await?
+        };
+        let Some(installed) = installed else {
+            return Ok(());
+        };
+        if !installed.cmp_precedence(&target).is_lt()
+            || !registry_agent_auto_updates(self.metadata.id.as_ref(), cx)
+        {
+            return Ok(());
+        }
+        fs.atomic_write(pending, installed.to_string()).await?;
+        let result = prepare_npx_agent(
+            fs,
+            node_runtime,
+            &install_dir,
+            &self.package,
+            Some(&target.to_string()),
+        )
+        .await;
+        drop(install_guard);
+        notify_registry_npx_package_updated(cx);
+        result.map(|_| ())
+    }
+}
+
+fn registry_npm_package_version(package: &str, registry_version: &str) -> Option<Version> {
+    let (_, version) = split_npm_package_spec(package);
+    version
+        .and_then(|version| Version::parse(version).ok())
+        .or_else(|| Version::parse(registry_version).ok())
+}
+
+fn registry_agent_auto_updates(id: &str, cx: &AsyncApp) -> bool {
+    cx.update(|cx| {
+        !crate::DisableAiSettings::get_global(cx).disable_ai
+            && AllAgentServersSettings::get_global(cx)
+                .get(id)
+                .is_some_and(CustomAgentServerSettings::should_auto_update)
+    })
 }
 
 fn npx_install_dir(registry_id: &str) -> PathBuf {
@@ -1750,6 +2065,8 @@ static NPX_INSTALL_LOCKS: LazyLock<
     parking_lot::Mutex<HashMap<PathBuf, Arc<async_lock::Mutex<()>>>>,
 > = LazyLock::new(Default::default);
 
+const NPX_UPDATE_PENDING_FILE: &str = "update-pending";
+
 fn npx_install_lock(install_dir: &Path) -> Arc<async_lock::Mutex<()>> {
     NPX_INSTALL_LOCKS
         .lock()
@@ -1758,19 +2075,71 @@ fn npx_install_lock(install_dir: &Path) -> Arc<async_lock::Mutex<()>> {
         .clone()
 }
 
-async fn install_npx_package(
+fn notify_registry_npx_package_updated(cx: &AsyncApp) {
+    cx.update(|cx| {
+        if let Some(registry) = AgentRegistryStore::try_global(cx) {
+            registry.update(cx, |_, cx| cx.emit(RegistryNpxPackageUpdated));
+        }
+    });
+}
+
+async fn prepare_npx_agent(
+    fs: &dyn Fs,
     node_runtime: &PackageManagerRuntime,
     install_dir: &Path,
-    package_spec: &str,
-) -> Result<()> {
-    node_runtime
-        .run_package_manager_subcommand(
-            Some(install_dir),
-            "install",
-            &[package_spec, "--save-exact"],
+    registry_package: &str,
+    version_override: Option<&str>,
+) -> Result<PathBuf> {
+    let (package_name, _) = split_npm_package_spec(registry_package);
+    let pinned_version = version_override.and_then(|version| Version::parse(version).ok());
+    let install = || async {
+        if let Some(version) = &pinned_version {
+            node_runtime
+                .package_manager_install_exact_version(install_dir, package_name, version)
+                .await?;
+        } else {
+            let package = package_with_version(registry_package, version_override);
+            let (_, package_spec) = bounded_npm_package_spec(&package);
+            node_runtime
+                .run_package_manager_subcommand(
+                    Some(install_dir),
+                    "install",
+                    &[&package_spec, "--save-exact"],
+                )
+                .await?;
+        }
+        anyhow::Ok(())
+    };
+
+    fs.create_dir(install_dir).await?;
+    install().await?;
+    let node_modules_dir = install_dir.join("node_modules");
+    if let Some(incomplete_package_dir) = find_incomplete_npm_package(fs, &node_modules_dir).await?
+    {
+        log::warn!(
+            "npm package at {incomplete_package_dir:?} is missing its package.json, reinstalling {package_name}"
+        );
+        fs.remove_dir(
+            &node_modules_dir,
+            RemoveOptions {
+                recursive: true,
+                ignore_if_not_exists: true,
+            },
         )
-        .await?;
-    Ok(())
+        .await
+        .with_context(|| format!("removing {node_modules_dir:?}"))?;
+        install().await?;
+    }
+    let executable = node_runtime::read_package_executable(node_modules_dir, package_name).await?;
+    fs.remove_file(
+        &install_dir.join(NPX_UPDATE_PENDING_FILE),
+        RemoveOptions {
+            recursive: false,
+            ignore_if_not_exists: true,
+        },
+    )
+    .await?;
+    Ok(executable)
 }
 
 /// Returns the first top-level package directory in `node_modules` that has no package.json.
@@ -1930,6 +2299,27 @@ impl AllAgentServersSettings {
         self.values()
             .any(|s| matches!(s, CustomAgentServerSettings::Registry { .. }))
     }
+
+    pub fn registry_settings_key<'a>(
+        settings: &'a settings::AllAgentServersSettings,
+        id: &str,
+    ) -> Option<&'a str> {
+        settings
+            .0
+            .get_key_value(id)
+            .or_else(|| {
+                settings.0.iter().find(|(key, _)| {
+                    EXTENSION_TO_REGISTRY_IDS.get(key.as_str()).copied() == Some(id)
+                })
+            })
+            .and_then(|(key, settings)| {
+                matches!(
+                    settings,
+                    settings::CustomAgentServerSettings::Registry { .. }
+                )
+                .then_some(key.as_str())
+            })
+    }
 }
 
 #[derive(Clone, JsonSchema, Debug, PartialEq)]
@@ -1960,6 +2350,7 @@ pub enum CustomAgentServerSettings {
         ///
         /// Default: None
         package_version: Option<String>,
+        auto_update: Option<bool>,
         /// Additional environment variables to pass to the agent.
         ///
         /// Default: {}
@@ -1986,6 +2377,17 @@ pub enum CustomAgentServerSettings {
 }
 
 impl CustomAgentServerSettings {
+    pub fn should_auto_update(&self) -> bool {
+        match self {
+            Self::Registry {
+                package_version,
+                auto_update,
+                ..
+            } => auto_update.unwrap_or(package_version.is_none()),
+            Self::Custom { .. } => false,
+        }
+    }
+
     pub fn command(&self) -> Option<&AgentServerCommand> {
         match self {
             CustomAgentServerSettings::Custom { command, .. } => Some(command),
@@ -2056,12 +2458,14 @@ impl From<settings::CustomAgentServerSettings> for CustomAgentServerSettings {
             settings::CustomAgentServerSettings::Registry {
                 env,
                 package_version,
+                auto_update,
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
             } => CustomAgentServerSettings::Registry {
                 env,
                 package_version,
+                auto_update,
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
@@ -2102,7 +2506,6 @@ mod tests {
     #[cfg(feature = "test-support")]
     use http_client::{AsyncBody, FakeHttpClient, Response};
     use node_runtime::PackageManagerRuntime;
-    use settings::Settings as _;
 
     #[cfg(feature = "test-support")]
     const TEST_ARCHIVE_URL: &str = "https://example.test/agent";
@@ -2158,6 +2561,7 @@ mod tests {
                 http_client,
                 node_runtime: PackageManagerRuntime::unavailable(),
                 project_environment,
+                auto_update: true,
                 installation_dir,
                 version: "1.0.0".into(),
                 targets,
@@ -2212,6 +2616,7 @@ mod tests {
                                 name.to_string(),
                                 settings::CustomAgentServerSettings::Registry {
                                     package_version: None,
+                                    auto_update: None,
                                     env: HashMap::default(),
                                     default_mode: None,
                                     default_config_options: HashMap::default(),
@@ -2286,6 +2691,28 @@ mod tests {
             package_with_version("agent-package@2.9.0", None),
             "agent-package@2.9.0"
         );
+    }
+
+    #[test]
+    fn registry_auto_update_defaults_to_enabled_unless_pinned() -> Result<()> {
+        for (content, enabled) in [
+            (r#"{"type":"registry"}"#, true),
+            (r#"{"type":"registry","auto_update":false}"#, false),
+            (r#"{"type":"registry","package_version":"1.1.0"}"#, false),
+            (
+                r#"{"type":"registry","package_version":"1.1.0","auto_update":true}"#,
+                true,
+            ),
+            (r#"{"type":"custom","command":"agent"}"#, false),
+        ] {
+            let settings: settings::CustomAgentServerSettings = serde_json::from_str(content)?;
+            assert_eq!(
+                CustomAgentServerSettings::from(settings).should_auto_update(),
+                enabled,
+                "{content}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

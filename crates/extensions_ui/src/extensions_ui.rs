@@ -12,7 +12,7 @@ use cloud_api_types::{ExtensionMetadata, ExtensionProvides};
 use collections::{BTreeMap, BTreeSet};
 use command_palette_hooks::CommandPaletteFilter;
 use editor::{Editor, EditorElement, EditorStyle};
-use extension_host::{ExtensionIndexEntry, ExtensionManifest, ExtensionStore};
+use extension_host::{ExtensionIndexEntry, ExtensionManifest, ExtensionSettings, ExtensionStore};
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use git::{GitHostingProviderRegistry, parse_git_remote_url};
 use gpui::{
@@ -30,7 +30,7 @@ use project::built_in_language_servers::{BuiltInLanguageServers, BuiltInServerEv
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::{Settings, SettingsContent};
+use settings::{Settings, SettingsContent, update_settings_file};
 use strum::IntoEnumIterator as _;
 use theme_settings::ThemeSettings;
 use ui::{
@@ -1041,7 +1041,8 @@ impl ExtensionsPage {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<ContextMenu> {
-        ContextMenu::build(window, cx, |context_menu, window, _| {
+        ContextMenu::build(window, cx, |context_menu, window, cx| {
+            let auto_update = ExtensionSettings::get_global(cx).should_auto_update(&extension_id);
             context_menu
                 .entry(
                     "Install Another Version...",
@@ -1052,6 +1053,27 @@ impl ExtensionsPage {
                             this.show_extension_version_list(extension_id.clone(), window, cx)
                         }
                     }),
+                )
+                .entry(
+                    if auto_update {
+                        "Disable Auto Update"
+                    } else {
+                        "Enable Auto Update"
+                    },
+                    None,
+                    {
+                        let extension_id = extension_id.clone();
+                        move |_, cx| {
+                            let fs = <dyn fs::Fs>::global(cx);
+                            let extension_id = extension_id.clone();
+                            update_settings_file(fs, cx, move |settings, _| {
+                                settings
+                                    .extension
+                                    .auto_update_extensions
+                                    .insert(extension_id, !auto_update);
+                            });
+                        }
+                    },
                 )
                 .entry("Copy Extension ID", None, {
                     let extension_id = extension_id.clone();

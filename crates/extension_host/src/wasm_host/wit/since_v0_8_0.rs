@@ -798,11 +798,21 @@ impl nodejs::Host for WasmState {
             .grant_npm_install_package(&package_name)
             .into_wasmtime_result()?;
 
-        self.node_runtime()
-            .await
-            .package_manager_install_packages(&self.work_dir(), &[(&package_name, &version)])
-            .await
-            .to_wasmtime_result()
+        let node_runtime = self.node_runtime().await;
+        let directory = self.work_dir();
+        match Version::parse(&version) {
+            Ok(version) => {
+                node_runtime
+                    .package_manager_install_exact_version(&directory, &package_name, &version)
+                    .await
+            }
+            Err(_) => {
+                node_runtime
+                    .package_manager_install_packages(&directory, &[(&package_name, &version)])
+                    .await
+            }
+        }
+        .to_wasmtime_result()
     }
 }
 

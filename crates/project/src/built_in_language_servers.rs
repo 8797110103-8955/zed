@@ -341,7 +341,7 @@ impl BuiltInLanguageServers {
                             ensure!(VersionReq::parse(requirement)?.matches(version), "this version is incompatible with the language server adapter");
                         }
                         let node = node.as_ref().context("package manager is unavailable in this workspace")?;
-                        node.package_manager_install_packages(&directory, &[(package, &version.to_string())]).await?;
+                        node.package_manager_install_exact_version(&directory, package, version).await?;
                         adapter.adapter.managed_cached_binary(directory.to_path_buf(), delegate.as_ref()).await.context("the selected package does not contain a supported language server executable")?
                     } else {
                         adapter.adapter.try_fetch_server_binary(&delegate, directory.to_path_buf(), false, cx).await?

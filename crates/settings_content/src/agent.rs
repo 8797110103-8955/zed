@@ -908,6 +908,10 @@ pub enum CustomAgentServerSettings {
         ///
         /// Default: None
         package_version: Option<String>,
+        /// Automatically update this agent from the ACP Registry.
+        ///
+        /// Defaults to true unless a package version is pinned.
+        auto_update: Option<bool>,
         /// Additional environment variables to pass to the agent.
         ///
         /// Default: {}

@@ -582,6 +582,7 @@ fn render_registry_agent_button(
                     agent_servers.entry(agent_id).or_insert_with(|| {
                         CustomAgentServerSettings::Registry {
                             package_version: None,
+                            auto_update: None,
                             env: Default::default(),
                             default_mode: None,
                             default_config_options: HashMap::default(),

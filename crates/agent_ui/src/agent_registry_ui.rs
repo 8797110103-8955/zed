@@ -26,6 +26,7 @@ use util::ResultExt as _;
 use workspace::{
     Workspace,
     item::{Item, ItemEvent},
+    workspace_error::PortalError,
 };
 
 use crate::agent_version_selector::{AgentVersionSelector, AgentVersionSelectorDelegate};
@@ -559,7 +560,7 @@ impl AgentRegistryPage {
                 Some(ContextMenu::build(
                     window,
                     cx,
-                    move |mut menu, window, _| {
+                    move |mut menu, window, cx| {
                         if let Some(package) = package {
                             let agent_id = agent_id.clone();
                             menu = menu.entry(
@@ -577,6 +578,50 @@ impl AgentRegistryPage {
                                 }),
                             );
                         }
+                        if let Some(settings @ CustomAgentServerSettings::Registry { .. }) =
+                            AllAgentServersSettings::get_global(cx).get(&agent_id)
+                        {
+                            let auto_update = settings.should_auto_update();
+                            let agent_id = agent_id.clone();
+                            menu = menu.entry(
+                                if auto_update {
+                                    "Disable Auto Update"
+                                } else {
+                                    "Enable Auto Update"
+                                },
+                                None,
+                                move |_, cx| {
+                                    let fs = <dyn Fs>::global(cx);
+                                    let agent_id = agent_id.clone();
+                                    update_settings_file(fs, cx, move |settings, _| {
+                                        let Some(agents) = settings.agent_servers.as_mut() else {
+                                            return;
+                                        };
+                                        let Some(key) =
+                                            AllAgentServersSettings::registry_settings_key(
+                                                agents, &agent_id,
+                                            )
+                                            .map(str::to_owned)
+                                        else {
+                                            return;
+                                        };
+                                        if let Some(
+                                            settings::CustomAgentServerSettings::Registry {
+                                                auto_update: setting,
+                                                package_version,
+                                                ..
+                                            },
+                                        ) = agents.get_mut(&key)
+                                        {
+                                            *setting = Some(!auto_update);
+                                            if !auto_update {
+                                                *package_version = None;
+                                            }
+                                        }
+                                    });
+                                },
+                            );
+                        }
                         menu.entry("Copy Agent ID", None, move |_, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(agent_id.clone()));
                         })
@@ -584,6 +629,11 @@ impl AgentRegistryPage {
                 ))
             });
 
+        let auto_update_error = self
+            .registry_store
+            .read(cx)
+            .auto_update_error(agent.id())
+            .cloned();
         AgentRegistryCard::new()
             .child(
                 h_flex()
@@ -594,6 +644,14 @@ impl AgentRegistryPage {
                             .child(icon)
                             .child(Headline::new(agent.name().clone()).size(HeadlineSize::Small))
                             .child(Label::new(version_label).color(Color::Muted))
+                            .when_some(auto_update_error, |row, error| {
+                                row.child(
+                                    IconButton::new("agent-auto-update-error", IconName::Warning)
+                                        .icon_size(IconSize::Small)
+                                        .icon_color(Color::Warning)
+                                        .tooltip(move |_, cx| Tooltip::simple(error.clone(), cx)),
+                                )
+                            })
                             .when(!supports_current_platform, |this| {
                                 this.child(
                                     Label::new("Not supported on this platform")
@@ -649,7 +707,12 @@ impl AgentRegistryPage {
         else {
             return;
         };
-        let fs = workspace.read(cx).project().read(cx).fs().clone();
+        let agent_servers = workspace
+            .read(cx)
+            .project()
+            .read(cx)
+            .agent_server_store()
+            .clone();
 
         cx.spawn_in(window, async move |_, cx| {
             let (package_name, _) = split_npm_package_spec(&package);
@@ -658,12 +721,38 @@ impl AgentRegistryPage {
                 .await?;
 
             workspace.update_in(cx, |workspace, window, cx| {
+                let workspace_handle = cx.weak_entity();
                 workspace.toggle_modal(window, cx, |window, cx| {
                     let delegate = AgentVersionSelectorDelegate::new(
-                        fs,
                         cx.entity().downgrade(),
-                        agent_id,
                         package_info.versions,
+                        move |version, window, cx| {
+                            let install = agent_servers.update(cx, |store, cx| {
+                                store.install_registry_npx_version(agent_id.clone(), version, cx)
+                            });
+                            let workspace = workspace_handle.clone();
+                            let agent_id = agent_id.clone();
+                            window
+                                .spawn(cx, async move |cx| match install.await {
+                                    Ok(()) => cx.update(|window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(zed_actions::agent::SelectAgent {
+                                                agent: agent_id,
+                                            }),
+                                            cx,
+                                        );
+                                    }),
+                                    Err(error) => workspace.update(cx, |workspace, cx| {
+                                        workspace.show_error(
+                                            PortalError::new(format!(
+                                                "Failed to install {agent_id}: {error:#}"
+                                            )),
+                                            cx,
+                                        );
+                                    }),
+                                })
+                                .detach_and_log_err(cx);
+                        },
                     );
                     AgentVersionSelector::new(delegate, window, cx)
                 });
@@ -708,6 +797,7 @@ impl AgentRegistryPage {
                                 agent_servers.entry(agent_id).or_insert_with(|| {
                                     settings::CustomAgentServerSettings::Registry {
                                         package_version: None,
+                                        auto_update: None,
                                         default_mode: None,
                                         env: Default::default(),
                                         default_config_options: HashMap::default(),

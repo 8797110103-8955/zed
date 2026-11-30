@@ -891,7 +891,10 @@ fn main() {
             cx,
             app_state.fs.clone(),
             app_state.client.http_client(),
-        );
+        )
+        .update(cx, |registry, cx| {
+            registry.enable_auto_updates(app_state.node_runtime.clone(), cx);
+        });
         agent_ui::init(
             app_state.fs.clone(),
             prompt_builder,

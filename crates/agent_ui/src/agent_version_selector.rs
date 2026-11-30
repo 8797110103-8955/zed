@@ -1,15 +1,11 @@
 use std::sync::Arc;
 
-use collections::HashMap;
-use fs::Fs;
 use gpui::{App, DismissEvent, Entity, EventEmitter, Focusable, Task, WeakEntity, prelude::*};
 use picker::{FuzzyVersionMatches, Picker, PickerDelegate};
 use semver::Version;
-use settings::update_settings_file;
 use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt;
 use workspace::ModalView;
-use zed_actions::agent::SelectAgent;
 
 pub struct AgentVersionSelector {
     picker: Entity<Picker<AgentVersionSelectorDelegate>>,
@@ -43,19 +39,17 @@ impl AgentVersionSelector {
 }
 
 pub struct AgentVersionSelectorDelegate {
-    fs: Arc<dyn Fs>,
     selector: WeakEntity<AgentVersionSelector>,
-    agent_id: String,
     versions: Vec<Version>,
     matches: FuzzyVersionMatches,
+    install: Box<dyn Fn(Version, &mut Window, &mut App)>,
 }
 
 impl AgentVersionSelectorDelegate {
     pub fn new(
-        fs: Arc<dyn Fs>,
         selector: WeakEntity<AgentVersionSelector>,
-        agent_id: String,
         mut versions: Vec<Version>,
+        install: impl Fn(Version, &mut Window, &mut App) + 'static,
     ) -> Self {
         versions.sort_unstable_by(|left, right| right.cmp(left));
         versions.dedup();
@@ -64,11 +58,10 @@ impl AgentVersionSelectorDelegate {
             FuzzyVersionMatches::new(versions.iter().map(|version| format!("v{version}")));
 
         Self {
-            fs,
             selector,
-            agent_id,
             versions,
             matches,
+            install: Box::new(install),
         }
     }
 }
@@ -128,35 +121,7 @@ impl PickerDelegate for AgentVersionSelectorDelegate {
             return;
         };
 
-        let agent_id = self.agent_id.clone();
-        let version = version.to_string();
-        update_settings_file(self.fs.clone(), cx, {
-            let agent_id = agent_id.clone();
-            move |settings, _| {
-                let agent_servers = settings.agent_servers.get_or_insert_default();
-                match agent_servers.get_mut(agent_id.as_str()) {
-                    Some(settings::CustomAgentServerSettings::Registry {
-                        package_version, ..
-                    }) => {
-                        *package_version = Some(version);
-                    }
-                    Some(settings::CustomAgentServerSettings::Custom { .. }) => {}
-                    None => {
-                        agent_servers.insert(
-                            agent_id,
-                            settings::CustomAgentServerSettings::Registry {
-                                package_version: Some(version),
-                                env: HashMap::default(),
-                                default_mode: None,
-                                default_config_options: HashMap::default(),
-                                favorite_config_option_values: HashMap::default(),
-                            },
-                        );
-                    }
-                }
-            }
-        });
-        window.dispatch_action(Box::new(SelectAgent { agent: agent_id }), cx);
+        (self.install)(version.clone(), window, cx);
         self.dismissed(window, cx);
     }
 
@@ -188,40 +153,38 @@ impl PickerDelegate for AgentVersionSelectorDelegate {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
-    use fs::FakeFs;
     use gpui::TestAppContext;
     use settings::SettingsStore;
 
     use super::*;
 
     #[gpui::test]
-    async fn test_agent_version_picker_writes_the_filtered_version(cx: &mut TestAppContext) {
-        let fs = FakeFs::new(cx.executor());
-        let settings_path = paths::settings_file();
-        fs.create_dir(settings_path.parent().expect("settings directory"))
-            .await
-            .expect("create settings directory");
-        fs.insert_file(settings_path, b"{}".to_vec()).await;
+    async fn test_agent_version_picker_installs_the_filtered_version(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            let mut settings = SettingsStore::test(cx);
-            settings.watch_settings_files(fs.clone(), cx, |_, _, _| {});
+            let settings = SettingsStore::test(cx);
             cx.set_global(settings);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
         });
 
+        let installs = Rc::new(RefCell::new(Vec::new()));
         let (selector, cx) = cx.add_window_view(|window, cx| {
             let delegate = AgentVersionSelectorDelegate::new(
-                fs.clone(),
                 cx.weak_entity(),
-                "test-agent".to_string(),
                 vec![
                     Version::new(1, 0, 0),
                     Version::new(3, 0, 0),
                     Version::new(2, 0, 0),
                 ],
+                {
+                    let installs = installs.clone();
+                    move |version, _, _| installs.borrow_mut().push(version)
+                },
             );
             AgentVersionSelector::new(delegate, window, cx)
         });
@@ -242,7 +205,7 @@ mod tests {
             picker.delegate.confirm(false, window, cx);
         });
         assert_eq!(dismissals.get(), 1);
-        assert_eq!(fs.load(settings_path).await.expect("read settings"), "{}");
+        assert!(installs.borrow().is_empty());
 
         picker.update_in(cx, |picker, window, cx| {
             picker.set_query("2.0.0", window, cx)
@@ -253,12 +216,6 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(dismissals.get(), 2);
-        let content = fs.load(settings_path).await.expect("load written settings");
-        let settings: serde_json::Value =
-            serde_json::from_str(&content).expect("valid settings JSON");
-        assert_eq!(
-            settings["agent_servers"]["test-agent"]["package_version"],
-            "2.0.0"
-        );
+        assert_eq!(*installs.borrow(), [Version::new(2, 0, 0)]);
     }
 }
