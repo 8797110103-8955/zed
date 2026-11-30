@@ -7,8 +7,8 @@ use collections::HashMap;
 use fs::Fs;
 use futures::{AsyncReadExt, future::join_all};
 use gpui::{
-    App, AppContext as _, BackgroundExecutor, Context, Entity, FutureExt as _, Global,
-    SharedString, Task, TaskExt,
+    App, AppContext as _, BackgroundExecutor, Context, Entity, EventEmitter, FutureExt as _,
+    Global, SharedString, Task, TaskExt,
 };
 use http_client::{AsyncBody, HttpClient, StatusCode};
 use serde::Deserialize;
@@ -117,6 +117,10 @@ pub struct RegistryTargetConfig {
 struct GlobalAgentRegistryStore(Entity<AgentRegistryStore>);
 
 impl Global for GlobalAgentRegistryStore {}
+
+pub struct RegistryNpxPackageUpdated;
+
+impl EventEmitter<RegistryNpxPackageUpdated> for AgentRegistryStore {}
 
 pub struct AgentRegistryStore {
     fs: Arc<dyn Fs>,

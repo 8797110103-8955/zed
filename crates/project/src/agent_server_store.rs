@@ -29,7 +29,10 @@ use url::Url;
 use util::{ResultExt as _, debug_panic};
 
 use crate::ProjectEnvironment;
-use crate::agent_registry_store::{AgentRegistryStore, RegistryAgent, RegistryTargetConfig};
+use crate::agent_registry_store::{
+    AgentRegistryStore, RegistryAgent, RegistryNpxAgent, RegistryNpxPackageUpdated,
+    RegistryTargetConfig,
+};
 
 use crate::worktree_store::WorktreeStore;
 
@@ -1654,40 +1657,46 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
                 .await
                 .unwrap_or_default();
 
-            let install_dir = paths::external_agents_dir()
-                .join("registry")
-                .join("npx")
-                .join(sanitize_path_component(&registry_id));
+            let install_dir = npx_install_dir(&registry_id);
 
             // Every project and connection calls this, and concurrent `npm install`s in the same
             // directory can leave packages half-extracted (e.g. without a package.json).
             let install_lock = npx_install_lock(&install_dir);
             let _install_guard = install_lock.lock().await;
 
-            fs.create_dir(&install_dir).await?;
-
             let (package_name, package_spec) = bounded_npm_package_spec(&package);
             let node_modules_dir = install_dir.join("node_modules");
-            install_npx_package(&node_runtime, &install_dir, &package_spec).await?;
-            if let Some(incomplete_package_dir) =
-                find_incomplete_npm_package(fs.as_ref(), &node_modules_dir).await?
-            {
-                log::warn!(
-                    "npm package at {incomplete_package_dir:?} is missing its package.json, reinstalling {package_name}"
-                );
-                fs.remove_dir(
-                    &node_modules_dir,
-                    RemoveOptions {
-                        recursive: true,
-                        ignore_if_not_exists: true,
-                    },
-                )
-                .await
-                .with_context(|| format!("removing {node_modules_dir:?}"))?;
+            let executable = async {
+                fs.create_dir(&install_dir).await?;
                 install_npx_package(&node_runtime, &install_dir, &package_spec).await?;
+                if let Some(incomplete_package_dir) =
+                    find_incomplete_npm_package(fs.as_ref(), &node_modules_dir).await?
+                {
+                    log::warn!(
+                        "npm package at {incomplete_package_dir:?} is missing its package.json, reinstalling {package_name}"
+                    );
+                    fs.remove_dir(
+                        &node_modules_dir,
+                        RemoveOptions {
+                            recursive: true,
+                            ignore_if_not_exists: true,
+                        },
+                    )
+                    .await
+                    .with_context(|| format!("removing {node_modules_dir:?}"))?;
+                    install_npx_package(&node_runtime, &install_dir, &package_spec).await?;
+                }
+                node_runtime::read_package_executable(node_modules_dir, package_name).await
             }
-            let executable =
-                node_runtime::read_package_executable(node_modules_dir, package_name).await?;
+            .await;
+            drop(_install_guard);
+
+            cx.update(|cx| {
+                if let Some(registry) = AgentRegistryStore::try_global(cx) {
+                    registry.update(cx, |_, cx| cx.emit(RegistryNpxPackageUpdated));
+                }
+            });
+            let executable = executable?;
 
             env.extend(node_runtime::node_command_env());
             env.extend(distribution_env);
@@ -1716,6 +1725,25 @@ impl ExternalAgentServer for LocalRegistryNpxAgent {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+impl RegistryNpxAgent {
+    pub async fn installed_version(&self) -> Result<Option<Version>> {
+        let install_dir = npx_install_dir(self.metadata.id.as_ref());
+        let (package_name, _) = split_npm_package_spec(&self.package);
+        let install_lock = npx_install_lock(&install_dir);
+        let _install_guard = install_lock.lock().await;
+        node_runtime::read_package_installed_version(install_dir.join("node_modules"), package_name)
+            .await
+            .with_context(|| format!("reading installed version for {package_name}"))
+    }
+}
+
+fn npx_install_dir(registry_id: &str) -> PathBuf {
+    paths::external_agents_dir()
+        .join("registry")
+        .join("npx")
+        .join(sanitize_path_component(registry_id))
 }
 
 static NPX_INSTALL_LOCKS: LazyLock<

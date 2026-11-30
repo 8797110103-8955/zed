@@ -4,11 +4,13 @@ use client::zed_urls;
 use collections::HashMap;
 use editor::{Editor, EditorElement, EditorStyle};
 use fs::Fs;
+use futures::future::join_all;
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, Focusable, KeyContext,
-    ParentElement, Point, Render, RenderOnce, SharedString, Styled, TextStyle,
-    UniformListScrollHandle, WeakEntity, Window, point, uniform_list,
+    Anchor, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter,
+    Focusable, KeyContext, ParentElement, Point, Render, RenderOnce, SharedString, Styled, Task,
+    TextStyle, UniformListScrollHandle, WeakEntity, Window, point, uniform_list,
 };
+use project::agent_registry_store::RegistryNpxPackageUpdated;
 use project::agent_server_store::{
     AllAgentServersSettings, CustomAgentServerSettings, split_npm_package_spec,
 };
@@ -20,6 +22,7 @@ use ui::{
     ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple, Tooltip, WithScrollbar,
     prelude::*,
 };
+use util::ResultExt as _;
 use workspace::{
     Workspace,
     item::{Item, ItemEvent},
@@ -85,6 +88,8 @@ pub struct AgentRegistryPage {
     registry_agents: Vec<RegistryAgent>,
     filtered_registry_indices: Vec<usize>,
     installed_statuses: HashMap<String, RegistryInstallStatus>,
+    installed_versions: HashMap<String, SharedString>,
+    installed_versions_task: Option<Task<()>>,
     query_editor: Entity<Editor>,
     filter: RegistryFilter,
     _subscriptions: Vec<gpui::Subscription>,
@@ -110,7 +115,13 @@ impl AgentRegistryPage {
             subscriptions.push(cx.observe(&registry_store, |this, _, cx| {
                 this.reload_registry_agents(cx);
             }));
+            subscriptions.push(cx.subscribe(
+                &registry_store,
+                |this, _, _: &RegistryNpxPackageUpdated, cx| this.refresh_installed_versions(cx),
+            ));
             subscriptions.push(cx.observe_global::<SettingsStore>(|this, cx| {
+                this.refresh_installed_statuses(cx);
+                this.refresh_installed_versions(cx);
                 this.filter_registry_agents(cx);
             }));
 
@@ -121,11 +132,14 @@ impl AgentRegistryPage {
                 registry_agents: Vec::new(),
                 filtered_registry_indices: Vec::new(),
                 installed_statuses: HashMap::default(),
+                installed_versions: HashMap::default(),
+                installed_versions_task: None,
                 query_editor,
                 filter: RegistryFilter::All,
                 _subscriptions: subscriptions,
             };
 
+            this.refresh_installed_statuses(cx);
             this.reload_registry_agents(cx);
             this.registry_store
                 .update(cx, |store, cx| store.refresh(cx));
@@ -148,6 +162,7 @@ impl AgentRegistryPage {
                         .cmp(&right.id().as_ref().to_lowercase())
                 })
         });
+        self.refresh_installed_versions(cx);
         self.filter_registry_agents(cx);
     }
 
@@ -174,6 +189,44 @@ impl AgentRegistryPage {
             .unwrap_or(RegistryInstallStatus::NotInstalled)
     }
 
+    fn refresh_installed_versions(&mut self, cx: &mut Context<Self>) {
+        let agents: Vec<_> = self
+            .registry_agents
+            .iter()
+            .filter_map(|agent| match agent {
+                RegistryAgent::Npx(agent)
+                    if self.install_status(agent.metadata.id.as_ref())
+                        == RegistryInstallStatus::InstalledRegistry =>
+                {
+                    Some(agent.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        let versions = cx.background_spawn(async move {
+            join_all(agents.into_iter().map(|agent| async move {
+                let version = agent.installed_version().await.log_err().flatten()?;
+                Some((
+                    agent.metadata.id.to_string(),
+                    SharedString::from(version.to_string()),
+                ))
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+        });
+        self.installed_versions_task = Some(cx.spawn(async move |this, cx| {
+            let versions = versions.await;
+            this.update(cx, |this, cx| {
+                this.installed_versions = versions;
+                cx.notify();
+            })
+            .log_err();
+        }));
+    }
+
     fn search_query(&self, cx: &mut App) -> Option<String> {
         let search = self.query_editor.read(cx).text(cx);
         if search.trim().is_empty() {
@@ -184,7 +237,6 @@ impl AgentRegistryPage {
     }
 
     fn filter_registry_agents(&mut self, cx: &mut Context<Self>) {
-        self.refresh_installed_statuses(cx);
         let search = self.search_query(cx).map(|search| search.to_lowercase());
         let filter = self.filter;
         let installed_statuses = self.installed_statuses.clone();
@@ -403,6 +455,16 @@ impl AgentRegistryPage {
     ) -> AgentRegistryCard {
         let install_status = self.install_status(agent.id().as_ref());
         let supports_current_platform = agent.supports_current_platform();
+        let version_label = match (install_status, agent) {
+            (RegistryInstallStatus::InstalledRegistry, RegistryAgent::Npx(_)) => self
+                .installed_versions
+                .get(agent.id().as_ref())
+                .map_or_else(
+                    || "Version unavailable".to_owned(),
+                    |version| format!("v{version}"),
+                ),
+            _ => format!("v{}", agent.version()),
+        };
 
         let icon = match agent.icon_path() {
             Some(icon_path) => Icon::from_external_svg(icon_path.clone()),
@@ -531,7 +593,7 @@ impl AgentRegistryPage {
                             .gap_2()
                             .child(icon)
                             .child(Headline::new(agent.name().clone()).size(HeadlineSize::Small))
-                            .child(Label::new(format!("v{}", agent.version())).color(Color::Muted))
+                            .child(Label::new(version_label).color(Color::Muted))
                             .when(!supports_current_platform, |this| {
                                 this.child(
                                     Label::new("Not supported on this platform")
