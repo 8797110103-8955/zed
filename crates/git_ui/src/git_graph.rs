@@ -1000,16 +1000,6 @@ struct CommitLine {
 }
 
 impl CommitLine {
-    fn direct_end_column(&self) -> Option<usize> {
-        let mut turns = self.segments.iter().filter_map(|segment| match segment {
-            CommitLineSegment::Curve { to_column, .. } => Some(*to_column),
-            CommitLineSegment::Straight { .. } => None,
-        });
-        let end_column = turns.next().unwrap_or(self.child_column);
-        // Multiple turns indicate a detour around commits already occupying the destination lane.
-        turns.next().is_none().then_some(end_column)
-    }
-
     fn first_visible_segment(&self, first_visible_row: usize) -> Option<(usize, usize, usize)> {
         let mut row = self.full_interval.start;
         let mut column = self.child_column;
@@ -4131,16 +4121,6 @@ impl GitGraph {
                     };
 
                     for line in commit_lines {
-                        let mut path = PathBuilder::stroke(LINE_WIDTH);
-                        if let Some(end_column) = line.direct_end_column() {
-                            let start = position(line.full_interval.start, line.child_column);
-                            let end = position(line.full_interval.end, end_column);
-                            path.move_to(start);
-                            append_commit_curve(&mut path, start, end);
-                            lines.entry(line.color_idx).or_default().push(path);
-                            continue;
-                        }
-
                         let Some((segment_index, start_row, mut column)) =
                             line.first_visible_segment(first_visible_row)
                         else {
@@ -4148,6 +4128,7 @@ impl GitGraph {
                         };
 
                         let mut start = position(start_row, column);
+                        let mut path = PathBuilder::stroke(LINE_WIDTH);
                         path.move_to(start);
 
                         for segment in &line.segments[segment_index..] {
