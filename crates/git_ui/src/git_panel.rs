@@ -1311,10 +1311,7 @@ struct GitPanelContextMenu {
 pub struct GitPanel {
     pub(crate) active_repository: Option<Entity<Repository>>,
     pub(crate) commit_editor: Entity<Editor>,
-    /// Whether the commit editor should fill the vertical height of the panel.
-    commit_editor_expanded: bool,
-    /// Whether the commit editor is hidden, leaving only the commit button row.
-    commit_editor_collapsed: bool,
+    commit_editor_layout: CommitEditorLayout,
     /// Set once the user toggles the editor here, so an untouched workspace keeps
     /// following `git_panel.commit_editor` instead of pinning its first value.
     commit_editor_toggled: bool,
@@ -1393,6 +1390,40 @@ pub struct GitPanel {
     change_entries: Vec<GitStatusEntry>,
     /// Diff editors look up a file's entry for every header they draw.
     change_entry_indices: HashMap<RepoPath, usize>,
+}
+
+/// The layout of the commit editor within the Git panel
+#[derive(Debug, PartialEq)]
+enum CommitEditorLayout {
+    Embedded,
+    Expanded,
+    Collapsed,
+}
+
+impl CommitEditorLayout {
+    fn is_expanded(&self) -> bool {
+        matches!(self, CommitEditorLayout::Expanded)
+    }
+
+    fn is_collapsed(&self) -> bool {
+        matches!(self, CommitEditorLayout::Collapsed)
+    }
+
+    fn editor_mode(&self) -> EditorMode {
+        match self {
+            CommitEditorLayout::Expanded => EditorMode::Full {
+                scale_ui_elements_with_buffer_font_size: false,
+                show_active_line_background: false,
+                sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
+            },
+            CommitEditorLayout::Embedded | CommitEditorLayout::Collapsed => {
+                EditorMode::AutoHeight {
+                    min_lines: 1,
+                    max_lines: Some(MAX_PANEL_EDITOR_LINES),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1570,7 +1601,7 @@ impl GitPanel {
                 // whatever this workspace last persisted.
                 if commit_editor != was_commit_editor {
                     let collapsed = commit_editor == GitPanelCommitEditor::Collapsed;
-                    if collapsed != this.commit_editor_collapsed {
+                    if collapsed != this.commit_editor_layout.is_collapsed() {
                         this.toggle_commit_editor(&Default::default(), window, cx);
                     }
                 }
@@ -1706,8 +1737,11 @@ impl GitPanel {
             let mut this = Self {
                 active_repository,
                 commit_editor,
-                commit_editor_expanded: false,
-                commit_editor_collapsed,
+                commit_editor_layout: if commit_editor_collapsed {
+                    CommitEditorLayout::Collapsed
+                } else {
+                    CommitEditorLayout::Embedded
+                },
                 commit_editor_toggled: commit_editor_was_serialized,
                 conflicted_count: 0,
                 conflicted_staged_count: 0,
@@ -2273,7 +2307,7 @@ impl GitPanel {
         let signoff_enabled = self.signoff_enabled;
         let commit_editor_collapsed = self
             .commit_editor_toggled
-            .then_some(self.commit_editor_collapsed);
+            .then_some(self.commit_editor_layout.is_collapsed());
         let commit_messages = self.serialized_commit_messages(cx);
         let collapsed_repositories = self.collapsed_repositories.clone();
         let kvp = KeyValueStore::global(cx);
@@ -2821,7 +2855,7 @@ impl GitPanel {
         }
         self.changes_collapsed = false;
         self.set_active_tab(GitPanelTab::Changes, window, cx);
-        if self.commit_editor_collapsed {
+        if self.commit_editor_layout.is_collapsed() {
             self.toggle_commit_editor(&ToggleCommitEditor, window, cx);
         }
         self.commit_editor.update(cx, |editor, cx| {
@@ -7621,38 +7655,44 @@ impl GitPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit_editor_expanded = !self.commit_editor_expanded;
-        self.commit_editor.update(cx, |editor, _cx| {
-            if self.commit_editor_expanded {
-                editor.set_mode(EditorMode::Full {
-                    scale_ui_elements_with_buffer_font_size: false,
-                    show_active_line_background: false,
-                    sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
-                })
-            } else {
-                editor.set_mode(EditorMode::AutoHeight {
-                    min_lines: 1,
-                    max_lines: Some(MAX_PANEL_EDITOR_LINES),
-                })
+        let was_collapsed = self.commit_editor_layout.is_collapsed();
+        self.commit_editor_layout = match self.commit_editor_layout {
+            CommitEditorLayout::Expanded => CommitEditorLayout::Embedded,
+            CommitEditorLayout::Embedded | CommitEditorLayout::Collapsed => {
+                CommitEditorLayout::Expanded
             }
+        };
+        self.commit_editor.update(cx, |editor, _cx| {
+            editor.set_mode(self.commit_editor_layout.editor_mode())
         });
-
+        if was_collapsed {
+            self.commit_editor_toggled = true;
+            self.serialize(cx);
+        }
         cx.notify();
     }
 
     fn toggle_commit_editor(
         &mut self,
         _: &ToggleCommitEditor,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit_editor_collapsed = !self.commit_editor_collapsed;
+        let was_expanded = self.commit_editor_layout.is_expanded();
+        self.commit_editor_layout = match self.commit_editor_layout {
+            CommitEditorLayout::Collapsed => CommitEditorLayout::Embedded,
+            CommitEditorLayout::Embedded | CommitEditorLayout::Expanded => {
+                CommitEditorLayout::Collapsed
+            }
+        };
         self.commit_editor_toggled = true;
-        // Filling the panel and being hidden are mutually exclusive states, so
-        // collapsing has to undo the fill rather than leave it dangling.
-        if self.commit_editor_collapsed && self.commit_editor_expanded {
-            self.toggle_fill_commit_editor(&Default::default(), window, cx);
+
+        if was_expanded {
+            self.commit_editor.update(cx, |editor, _cx| {
+                editor.set_mode(self.commit_editor_layout.editor_mode());
+            });
         }
+
         self.serialize(cx);
         cx.notify();
     }
@@ -7781,7 +7821,8 @@ impl GitPanel {
 
         let mut rows = Vec::new();
         let show_rows = !self.repositories_collapsed
-            && (!self.commit_editor_expanded || self.active_tab == GitPanelTab::History);
+            && (!self.commit_editor_layout.is_expanded()
+                || self.active_tab == GitPanelTab::History);
         let mut branch_picker_attached = false;
         let mut ancestors: Vec<(Arc<Path>, bool)> = Vec::new();
         for (index, repository) in repositories.iter().enumerate() {
@@ -8364,8 +8405,10 @@ impl GitPanel {
                 .py_1()
                 .gap_2()
                 .flex_none()
-                .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
-                .when(!self.commit_editor_collapsed, |this| {
+                .when(self.commit_editor_layout.is_expanded(), |this| {
+                    this.flex_1().min_h_0()
+                })
+                .when(!self.commit_editor_layout.is_collapsed(), |this| {
                     this.child(
                         panel_editor_container(window, cx)
                             .id("commit-editor-container")
@@ -8378,7 +8421,9 @@ impl GitPanel {
                             } else {
                                 cx.theme().colors().border_variant
                             })
-                            .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
+                            .when(self.commit_editor_layout.is_expanded(), |this| {
+                                this.flex_1().min_h_0()
+                            })
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 window.focus(&this.commit_editor.focus_handle(cx), cx);
                             }))
@@ -8386,7 +8431,7 @@ impl GitPanel {
                                 h_flex()
                                     .w_full()
                                     .items_start()
-                                    .when(self.commit_editor_expanded, |this| {
+                                    .when(self.commit_editor_layout.is_expanded(), |this| {
                                         this.flex_1().min_h_0()
                                     })
                                     .child(
@@ -8395,7 +8440,9 @@ impl GitPanel {
                                             .min_w_0()
                                             .p_1()
                                             .cursor_text()
-                                            .when(self.commit_editor_expanded, |this| this.h_full())
+                                            .when(self.commit_editor_layout.is_expanded(), |this| {
+                                                this.h_full()
+                                            })
                                             .on_action(|&zed_actions::editor::MoveUp, _, cx| {
                                                 cx.stop_propagation();
                                             })
@@ -10905,7 +10952,7 @@ impl Render for GitPanel {
                                         .when(self.amend_pending, |this| {
                                             this.child(self.render_pending_amend(cx))
                                         })
-                                        .when(!self.commit_editor_expanded, |this| {
+                                        .when(!self.commit_editor_layout.is_expanded(), |this| {
                                             this.map(|this| {
                                                 if let Some(repo) = self.active_repository.clone()
                                                     && has_entries
@@ -10983,10 +11030,14 @@ impl editor::Addon for GitPanelAddon {
 
 impl Panel for GitPanel {
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
+        let focus_commit_editor = match self.commit_editor_layout {
+            CommitEditorLayout::Collapsed => false,
+            CommitEditorLayout::Expanded => true,
+            CommitEditorLayout::Embedded => self.entries.is_empty(),
+        };
         if self.active_tab == GitPanelTab::Changes
             && self.active_repository.is_some()
-            && !self.commit_editor_collapsed
-            && (self.entries.is_empty() || self.commit_editor_expanded)
+            && focus_commit_editor
         {
             self.commit_editor.focus_handle(cx)
         } else {
@@ -17095,7 +17146,7 @@ mod tests {
         let panel = workspace.update_in(cx, GitPanel::new);
 
         panel.update_in(cx, |panel, window, cx| {
-            assert!(!panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
             assert!(matches!(
                 panel.commit_editor.read(cx).mode().clone(),
                 EditorMode::AutoHeight {
@@ -17105,14 +17156,14 @@ mod tests {
             ));
 
             panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
-            assert!(panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Expanded);
             assert!(matches!(
                 panel.commit_editor.read(cx).mode().clone(),
                 EditorMode::Full { .. }
             ));
 
             panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
-            assert!(!panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
             assert!(matches!(
                 panel.commit_editor.read(cx).mode().clone(),
                 EditorMode::AutoHeight {
@@ -17145,21 +17196,19 @@ mod tests {
         let panel = workspace.update_in(cx, GitPanel::new);
 
         panel.update_in(cx, |panel, window, cx| {
-            assert!(!panel.commit_editor_collapsed);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
 
             panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
-            assert!(panel.commit_editor_collapsed);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Collapsed);
 
             panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
-            assert!(!panel.commit_editor_collapsed);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
 
             panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
-            assert!(panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Expanded);
 
-            // Collapsing has to undo the fill, the two states can't both hold.
             panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
-            assert!(panel.commit_editor_collapsed);
-            assert!(!panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Collapsed);
             assert!(matches!(
                 panel.commit_editor.read(cx).mode().clone(),
                 EditorMode::AutoHeight { .. }
@@ -17168,8 +17217,61 @@ mod tests {
             panel.changes_collapsed = true;
             panel.focus_editor(&FocusEditor, window, cx);
             assert!(!panel.changes_collapsed);
-            assert!(!panel.commit_editor_collapsed);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
             assert!(panel.commit_editor.read(cx).is_focused(window));
+
+            panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
+            panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Expanded);
+            assert!(matches!(
+                panel.commit_editor.read(cx).mode().clone(),
+                EditorMode::Full { .. }
+            ));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_toggle_fill_commit_editor_from_collapsed_persists_visibility(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            "/root",
+            json!({ "project": { ".git": {}, "src": { "main.rs": "fn main() {}" } } }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/root/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        workspace.update(cx, |workspace, _cx| {
+            workspace.set_random_database_id();
+        });
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.executor().run_until_parked();
+
+        let panel = workspace.update_in(cx, GitPanel::new);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_commit_editor(&ToggleCommitEditor, window, cx);
+            panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
+            panel.focus_editor(&FocusEditor, window, cx);
+        });
+        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.run_until_parked();
+
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let restored_panel = GitPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("panel load should succeed");
+        cx.run_until_parked();
+
+        restored_panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
         });
     }
 
@@ -17196,7 +17298,7 @@ mod tests {
         // `git_panel::ToggleFocus` to focus on the panel itself.
         panel.update_in(&mut cx, |panel, _window, cx| {
             assert!(!panel.entries.is_empty());
-            assert!(!panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Embedded);
             assert_eq!(panel.focus_handle(cx), panel.focus_handle.clone());
         });
 
@@ -17205,7 +17307,7 @@ mod tests {
         // expanded.
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
-            assert!(panel.commit_editor_expanded);
+            assert_eq!(panel.commit_editor_layout, CommitEditorLayout::Expanded);
         });
 
         cx.dispatch_action(super::ToggleFocus);
