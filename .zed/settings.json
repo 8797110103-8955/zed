@@ -38,6 +38,10 @@
     },
   },
   "lsp": {
+    "oxfmt": {
+      "enabled": false,
+      "enable_lsp_tasks": true
+    },
     "rust-analyzer": {
       "initialization_options": {
         "procMacro": {

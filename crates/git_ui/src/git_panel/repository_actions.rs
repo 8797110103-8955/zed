@@ -383,36 +383,27 @@ fn read_pull_label(repository: &Entity<Repository>, cx: &mut Context<ContextMenu
     else {
         return "Pull";
     };
-    let Some(strategy) = repository.update(cx, |repository, cx| repository.pull_strategy(cx))
-    else {
-        return "Pull";
-    };
-    if let Some(strategy) = strategy.peek() {
-        return pull_label(*strategy);
-    }
-    let repository = repository.downgrade();
-    cx.spawn(async move |menu, cx| {
-        let strategy = strategy.await;
-        if let (Some(menu), Some(repository)) = (menu.upgrade(), repository.upgrade()) {
-            menu.update(cx, |menu, cx| {
-                let state = repository.read(cx);
-                if state
-                    .branch
-                    .as_ref()
-                    .is_some_and(|current| current.ref_name == branch)
-                    && state
-                        .git_store()
-                        .and_then(|store| store.read(cx).active_repository())
-                        .as_ref()
-                        == Some(&repository)
-                {
-                    menu.set_action_label(&git::Pull, pull_label(strategy), cx);
-                }
-            });
+    let subscription = cx.observe(repository, move |menu, repository, cx| {
+        let state = repository.read(cx);
+        if state
+            .branch
+            .as_ref()
+            .is_some_and(|current| current.ref_name == branch)
+            && let Some(strategy) = state.cached_pull_strategy()
+            && state
+                .git_store()
+                .and_then(|store| store.read(cx).active_repository())
+                .as_ref()
+                == Some(&repository)
+        {
+            menu.set_action_label(&git::Pull, pull_label(strategy), cx);
         }
+    });
+    cx.on_release(|_, _| drop(subscription)).detach();
+    repository.update(cx, |repository, cx| {
+        repository.refresh_pull_strategy(cx);
+        pull_label(repository.cached_pull_strategy().unwrap_or_default())
     })
-    .detach();
-    "Pull"
 }
 
 fn pull_label(strategy: PullStrategy) -> &'static str {
