@@ -1969,7 +1969,7 @@ impl GitGraph {
             },
             workspace,
             graph_data: graph,
-            author_filter: AuthorFilter::new(cx),
+            author_filter: AuthorFilter::new(window, cx),
             _commit_diff_task: None,
             context_menu: None,
             table_interaction_state,
@@ -2300,20 +2300,18 @@ impl GitGraph {
         Some(SharedString::from(name.to_string()))
     }
 
-    /// Renders a ref chip for the commit at `commit_idx`. Chips get a
-    /// right-click handler that opens a ref-specific context menu, so that
-    /// custom commands can be resolved against the clicked ref.
+    /// The right-click handler resolves custom commands against the clicked ref.
     fn render_ref_chip(
         &self,
         name: SharedString,
         accent_color: gpui::Hsla,
         is_head: bool,
-        commit_idx: usize,
+        commit_sha: Oid,
         background: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tooltip_text = name.clone();
-        let chip_id = SharedString::from(format!("git-graph-ref-chip-{commit_idx}-{name}"));
+        let chip_id = SharedString::from(format!("git-graph-ref-chip-{commit_sha}-{name}"));
 
         div()
             .id(chip_id)
@@ -2344,7 +2342,7 @@ impl GitGraph {
 
                         this.deploy_ref_context_menu(
                             event.position,
-                            commit_idx,
+                            commit_sha,
                             name.clone(),
                             window,
                             cx,
@@ -3087,23 +3085,25 @@ impl GitGraph {
     fn deploy_ref_context_menu(
         &mut self,
         position: Point<Pixels>,
-        index: usize,
+        sha: Oid,
         name: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(commit) = self.displayed_commit(index) else {
-            return;
-        };
-
-        let ref_entry = self.ref_menu_entry(commit.data.sha, &name, cx);
+        let ref_entry = self.ref_menu_entry(sha, &name, cx);
         let git_graph = cx.entity();
         let context_menu = ContextMenu::build(window, cx, move |menu, window, _| {
             menu.header(format!("Ref {name}"))
                 .map(|menu| ref_entry.add_entries(menu, &git_graph, window))
         });
 
-        self.set_context_menu(context_menu, position, Some(index), window, cx);
+        self.set_context_menu(
+            context_menu,
+            position,
+            self.row_for_sha(sha, cx),
+            window,
+            cx,
+        );
     }
 
     /// Builds a context menu listing the refs that aren't shown inline in the
@@ -3452,17 +3452,10 @@ impl GitGraph {
 
     fn render_commit_detail_panel(
         &self,
+        commit_entry: &CommitEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let Some(selected_idx) = self.selected_entry_idx else {
-            return Empty.into_any_element();
-        };
-
-        let Some(commit_entry) = self.displayed_commit(selected_idx) else {
-            return Empty.into_any_element();
-        };
-
         let Some(repository) = self.get_repository(cx) else {
             return Empty.into_any_element();
         };
@@ -3594,6 +3587,8 @@ impl GitGraph {
             }));
 
         v_flex()
+            .id("commit-detail-panel")
+            .debug_selector(|| "commit-detail-panel".into())
             .min_w(px(300.))
             .h_full()
             .bg(cx.theme().colors().editor_background)
@@ -3689,7 +3684,7 @@ impl GitGraph {
                                         name.clone(),
                                         accent_color,
                                         is_head,
-                                        selected_idx,
+                                        commit_entry.data.sha,
                                         cx.theme().colors().editor_background,
                                         cx,
                                     )
@@ -4342,7 +4337,7 @@ impl GitGraph {
                 primary_name.clone(),
                 accent_color,
                 is_head,
-                absolute_idx,
+                commit.data.sha,
                 background,
                 cx,
             );
@@ -4734,6 +4729,10 @@ impl Render for GitGraph {
             .filtered
             .as_ref()
             .map_or(commit_count, |filtered| filtered.rows.len());
+        let selected_commit = self
+            .selected_commit_sha
+            .and_then(|sha| self.graph_index_for_sha(sha, cx))
+            .and_then(|index| self.graph_data.commits.get(index));
 
         let error = self.get_repository(cx).and_then(|repo| {
             repo.read(cx)
@@ -5056,9 +5055,9 @@ impl Render for GitGraph {
                 // Registering a drop target ends the drag here; the ratio was
                 // already applied while dragging.
                 .on_drop::<DraggedSplitHandle>(|_, _, _| {})
-                .when(self.selected_entry_idx.is_some(), |this| {
+                .when_some(selected_commit, |this, commit| {
                     this.child(self.render_commit_view_resize_handle(window, cx))
-                        .child(self.render_commit_detail_panel(window, cx))
+                        .child(self.render_commit_detail_panel(commit, window, cx))
                 })
         };
 
@@ -6829,6 +6828,18 @@ mod tests {
             cx.simulate_click(bounds.center(), gpui::Modifiers::none());
         }
 
+        fn scroll_authors(cx: &mut gpui::VisualTestContext, delta: Pixels) {
+            let list = cx
+                .debug_bounds("author-filter-options")
+                .expect("author list");
+            cx.simulate_event(gpui::ScrollEvent {
+                position: list.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), delta)),
+                ..Default::default()
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let [newest, hidden, alias, oldest, unloaded] = [5, 4, 3, 2, 1].map(test_oid);
@@ -6837,10 +6848,10 @@ mod tests {
         fs.set_commit_data(
             Path::new("/project/.git"),
             [
-                (newest, hidden, "Alex", "alex@example.com"),
+                (newest, hidden, "Alex", "0@example.com"),
                 (hidden, alias, "Zora", "zora@example.com"),
-                (alias, oldest, "Alex", "shared@example.com"),
-                (oldest, unloaded, "Taylor", "shared@example.com"),
+                (alias, oldest, "Alex", "a@example.com"),
+                (oldest, unloaded, "A@example.com", "a@example.com"),
             ]
             .map(|(sha, parent, name, email)| {
                 (
@@ -6861,6 +6872,41 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, _| GraphView(graph.clone()));
         cx.simulate_resize(gpui::size(px(1200.), px(800.)));
         cx.run_until_parked();
+
+        click(cx, "author-filter-trigger");
+        assert_eq!(
+            cx.debug_bounds("author-filter-header")
+                .expect("header")
+                .size
+                .height,
+            cx.debug_bounds("author-group-option-0")
+                .expect("author row")
+                .size
+                .height,
+        );
+        let clear = cx
+            .debug_bounds("author-filter-clear")
+            .expect("Clear button");
+        cx.simulate_input("ZORA@EXAMPLE.COM");
+        assert!(cx.debug_bounds("author-group-option-0").is_none());
+        assert!(cx.debug_bounds("author-group-option-1").is_some());
+        assert_eq!(cx.debug_bounds("author-filter-clear"), Some(clear));
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.displayed_commit_count(), 5)
+        });
+
+        click(cx, "author-group-option-1");
+        assert!(cx.debug_bounds("commit-detail-panel").is_none());
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.displayed_commit_count(), 1)
+        });
+        click(cx, "author-filter-clear");
+        assert!(cx.debug_bounds("author-group-option-0").is_none());
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.displayed_commit_count(), 5)
+        });
+        cx.simulate_keystrokes("escape");
+
         graph.update(cx, |graph, cx| {
             graph.select_entry(1, ScrollStrategy::Nearest, cx)
         });
@@ -6870,14 +6916,21 @@ mod tests {
         let popover = cx
             .debug_bounds("author-filter")
             .expect("filter should be open");
-        assert!(
-            popover.top()
-                > cx.debug_bounds("author-filter-trigger")
-                    .expect("author header")
-                    .bottom()
-        );
+        let trigger = cx
+            .debug_bounds("author-filter-trigger")
+            .expect("author header");
+        assert!(popover.top() > trigger.bottom());
+        assert_eq!(popover.center().x, trigger.center().x);
+        let details = cx
+            .debug_bounds("commit-detail-panel")
+            .expect("commit details");
         click(cx, "author-disclosure-0");
+        let group = cx.debug_bounds("author-group-row-0").expect("author group");
+        let member = cx.debug_bounds("author-member-0-0").expect("author member");
+        assert_eq!(group.size, member.size);
+        assert_eq!(group.left(), member.left());
         click(cx, "author-member-0-0");
+        assert_eq!(cx.debug_bounds("commit-detail-panel"), Some(details));
         graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.displayed_commit_count(), 1);
             assert_eq!(
@@ -6920,6 +6973,34 @@ mod tests {
             assert_eq!(graph.displayed_commit_count(), 5);
             assert_eq!(selected_row_sha(graph), Some(oldest));
         });
+
+        cx.simulate_resize(gpui::size(px(1200.), px(190.)));
+        cx.run_until_parked();
+        scroll_authors(cx, px(-1000.));
+        let member_at_bottom = cx.debug_bounds("author-member-0-2").expect("last member");
+        click(cx, "author-filter-header");
+        cx.simulate_input("Zora");
+        assert!(cx.debug_bounds("author-member-0-2").is_none());
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.simulate_input("example.com");
+        assert_eq!(cx.debug_bounds("author-member-0-2"), Some(member_at_bottom));
+
+        click(cx, "author-member-0-2");
+        scroll_authors(cx, px(1000.));
+        let list = cx
+            .debug_bounds("author-filter-options")
+            .expect("author list");
+        let member = cx.debug_bounds("author-member-0-2").expect("last member");
+        assert!(member.bottom() > list.bottom());
+
+        click(cx, "author-filter-header");
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.simulate_input("example.co");
+        let member = cx
+            .debug_bounds("author-member-0-2")
+            .expect("selected member");
+        assert!(member.top() >= list.top() && member.bottom() <= list.bottom());
+
         cx.simulate_resize(gpui::size(px(590.), px(160.)));
         cx.run_until_parked();
         let popover = cx

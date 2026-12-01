@@ -1,14 +1,17 @@
 use super::{CommitEntry, GitGraph, ItemEvent, LogOrder};
 use collections::{HashMap, HashSet, IndexSet};
+use editor::{Editor, EditorEvent};
 use git::Oid;
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, ClickEvent, Context, FocusHandle, Pixels, Role,
-    ScrollHandle, ScrollStrategy, SharedString, Subscription, Toggled, Window, point, prelude::*,
-    px, size,
+    AnyElement, App, AvailableSpace, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable,
+    Pixels, Rems, Role, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    TextStyleRefinement, Toggled, Window, point, prelude::*, px, size,
 };
 use project::git_store::Repository;
 use std::rc::Rc;
-use ui::{Checkbox, Divider, ElevationIndex, Tooltip, WithScrollbar, prelude::*};
+use ui::{Checkbox, Divider, ElevationIndex, TextSize, Tooltip, WithScrollbar, prelude::*};
+
+const ROW_HEIGHT: Rems = rems(2.);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Author {
@@ -104,6 +107,11 @@ impl AuthorSnapshot {
                 });
             groups[group_index].count += count;
             groups[group_index].members.push((author, count));
+        }
+        for group in &mut groups {
+            group
+                .members
+                .sort_by_key(|(author, _)| author.name.eq_ignore_ascii_case(author.email.as_str()));
         }
         groups
     }
@@ -208,14 +216,32 @@ pub(super) struct AuthorFilter {
     selected: HashSet<Author>,
     expanded: HashSet<Author>,
     trigger_focus: FocusHandle,
-    popover_focus: FocusHandle,
+    search: Entity<Editor>,
+    search_changed: bool,
+    search_scroll_offset: Option<Pixels>,
     scroll: ScrollHandle,
     repository_observation: Option<Subscription>,
     snapshot_dirty: bool,
 }
 
 impl AuthorFilter {
-    pub fn new(cx: &mut App) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<GitGraph>) -> Self {
+        let search = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Search authors…", window, cx);
+            editor.set_text_style_refinement(TextStyleRefinement {
+                font_size: Some(TextSize::Small.rems(cx).into()),
+                ..Default::default()
+            });
+            editor
+        });
+        cx.subscribe(&search, |graph, _, event, cx| {
+            if matches!(event, EditorEvent::BufferEdited) {
+                graph.author_filter.search_changed = true;
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             filtered: None,
             open: false,
@@ -223,7 +249,9 @@ impl AuthorFilter {
             selected: HashSet::default(),
             expanded: HashSet::default(),
             trigger_focus: cx.focus_handle(),
-            popover_focus: cx.focus_handle(),
+            search,
+            search_changed: false,
+            search_scroll_offset: None,
             scroll: ScrollHandle::new(),
             repository_observation: None,
             snapshot_dirty: false,
@@ -236,11 +264,13 @@ impl AuthorFilter {
         self.snapshot = AuthorSnapshot::default();
         self.selected.clear();
         self.expanded.clear();
+        self.search_scroll_offset = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
     pub fn close(&mut self) {
         self.open = false;
+        self.search_changed = false;
         self.repository_observation = None;
     }
 
@@ -428,8 +458,11 @@ impl GitGraph {
                                         }
                                     })
                                 });
-                            let focus = this.author_filter.popover_focus.clone();
-                            window.on_next_frame(move |window, cx| focus.focus(window, cx));
+                            let search = &this.author_filter.search;
+                            if !search.read(cx).is_empty(cx) {
+                                search.update(cx, |editor, cx| editor.set_text("", window, cx));
+                            }
+                            search.focus_handle(cx).focus(window, cx);
                             cx.notify();
                         }
                     })),
@@ -438,78 +471,117 @@ impl GitGraph {
     }
 
     fn prepaint_author_filter(
-        &self,
+        &mut self,
         bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let filter = &self.author_filter;
+        let filter = &mut self.author_filter;
         let margin = px(8.);
         let gap = px(4.);
         let viewport = window.viewport_size();
         let width = rems(17.5)
             .to_pixels(window.rem_size())
             .min(viewport.width - margin * 2.);
-        let row_height = rems(2.).to_pixels(window.rem_size());
-        let member_height = rems(2.5).to_pixels(window.rem_size());
-        let header_height = rems(2.75).to_pixels(window.rem_size());
+        let row_height = window.pixel_snap(ROW_HEIGHT.to_pixels(window.rem_size()));
         let frame_height = rems(0.5).to_pixels(window.rem_size()) + px(3.);
-        let desired_height = filter
+        let query = filter.search.read(cx).text(cx).trim().to_lowercase();
+        let groups = filter
             .snapshot
             .groups
             .iter()
-            .map(|group| {
-                let expanded = group
-                    .members
-                    .first()
-                    .is_some_and(|(author, _)| filter.expanded.contains(author));
-                row_height
-                    + if expanded {
-                        group.members.len() as f32 * member_height
-                    } else {
-                        px(0.)
-                    }
+            .enumerate()
+            .filter(|(_, group)| {
+                query.is_empty()
+                    || group.members.iter().any(|(author, _)| {
+                        author.name.to_lowercase().contains(&query)
+                            || author.email.to_lowercase().contains(&query)
+                    })
             })
-            .sum::<Pixels>()
-            .max(row_height);
+            .map(|(index, group)| {
+                let expanded = group.members.len() > 1
+                    && group
+                        .members
+                        .first()
+                        .is_some_and(|(author, _)| filter.expanded.contains(author));
+                (index, group, expanded)
+            })
+            .collect::<Vec<_>>();
+        let search_changed = std::mem::take(&mut filter.search_changed);
+        let mut row_count = 0;
+        let mut selected_row = None;
+        for &(_, group, expanded) in &groups {
+            if search_changed && selected_row.is_none() {
+                match group.state(&filter.selected) {
+                    ToggleState::Unselected => {}
+                    ToggleState::Indeterminate if expanded => {
+                        selected_row = group
+                            .members
+                            .iter()
+                            .position(|(author, _)| filter.selected.contains(author))
+                            .map(|index| row_count + 1 + index);
+                    }
+                    _ => selected_row = Some(row_count),
+                }
+            }
+            row_count += 1 + if expanded { group.members.len() } else { 0 };
+        }
+        let desired_height = row_height * row_count.max(1) as f32;
         let below = viewport.height - bounds.bottom() - gap - margin;
         let above = bounds.top() - gap - margin;
-        let preferred_height = (desired_height + header_height + frame_height).min(px(444.));
+        let preferred_height = (desired_height + row_height + frame_height).min(px(444.));
         let place_above = preferred_height > below && above > below;
         let available = if place_above { above } else { below };
-        let list_height =
-            (preferred_height.min(available) - header_height - frame_height).max(px(0.));
+        let list_height = (preferred_height.min(available) - row_height - frame_height).max(px(0.));
+        if search_changed {
+            let mut offset = filter.scroll.offset();
+            let previous = filter.search_scroll_offset.take();
+            if let Some(row) = selected_row {
+                let top = row_height * row as f32;
+                let visible_height = (window.pixel_snap(list_height) - row_height).max(px(0.));
+                offset.y = offset.y.clamp(-top, -top + visible_height);
+            } else {
+                // Keep the offset through short result lists unless the user scrolls again.
+                if let Some(previous) = previous
+                    && offset.y == previous.max(-filter.scroll.max_offset().y)
+                {
+                    offset.y = previous;
+                }
+                filter.search_scroll_offset = Some(offset.y);
+            }
+            filter.scroll.set_offset(offset);
+        }
         let border = cx.theme().colors().border_variant;
         let list = v_flex()
             .id("author-filter-options")
+            .debug_selector(|| "author-filter-options".into())
             .w_full()
             .max_h(list_height)
             .overflow_y_scroll()
             .track_scroll(&filter.scroll)
-            .when(filter.snapshot.groups.is_empty(), |list| {
+            .when(groups.is_empty(), |list| {
+                let message = if query.is_empty() {
+                    "No authors loaded"
+                } else {
+                    "No matching authors"
+                };
                 list.child(
                     h_flex().h(row_height).px_2().child(
-                        Label::new("No authors loaded")
+                        Label::new(message)
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     ),
                 )
             })
-            .children(
-                filter
-                    .snapshot
-                    .groups
-                    .iter()
-                    .enumerate()
-                    .map(|(index, group)| self.render_author_group(index, group, cx)),
-            );
+            .children(groups.into_iter().map(|(index, group, expanded)| {
+                Self::render_author_group(index, group, expanded, &filter.selected, cx)
+            }));
 
         let mut popover = v_flex()
             .id("author-filter")
             .debug_selector(|| "author-filter".into())
             .role(Role::Dialog)
             .aria_label("Filter by Author")
-            .track_focus(&filter.popover_focus)
             .tab_group()
             .occlude()
             .elevation_2(cx)
@@ -531,20 +603,39 @@ impl GitGraph {
             )
             .child(
                 h_flex()
-                    .h(header_height)
-                    .justify_between()
-                    .px_2()
-                    .child(Label::new("Filter by Author").size(LabelSize::Small))
+                    .id("author-filter-header")
+                    .debug_selector(|| "author-filter-header".into())
+                    .relative()
+                    .h(row_height)
+                    .w_full()
                     .child(
-                        Button::new("clear-author-filter", "Clear")
-                            .label_size(LabelSize::Small)
-                            .color(Color::Accent)
-                            .disabled(filter.selected.is_empty())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.author_filter.selected.clear();
-                                this.author_filter.scroll.set_offset(point(px(0.), px(0.)));
-                                this.update_author_filter(window, cx);
-                            })),
+                        h_flex()
+                            .size_full()
+                            .pl_2()
+                            .pr(rems(3.5))
+                            .track_focus(&filter.search.focus_handle(cx).tab_stop(true))
+                            .child(filter.search.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .id("author-filter-clear")
+                            .debug_selector(|| "author-filter-clear".into())
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_2()
+                            .child(
+                                Button::new("clear-author-filter", "Clear")
+                                    .label_size(LabelSize::Small)
+                                    .color(Color::Accent)
+                                    .disabled(filter.selected.is_empty())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.author_filter.selected.clear();
+                                        this.author_filter.search_scroll_offset = None;
+                                        this.author_filter.scroll.set_offset(point(px(0.), px(0.)));
+                                        this.update_author_filter(window, cx);
+                                    })),
+                            ),
                     ),
             )
             .child(Divider::horizontal())
@@ -557,7 +648,6 @@ impl GitGraph {
             )
             .border_color(border)
             .into_any_element();
-        // The detail panel can change the column widths on any filter click.
         let popover_size = popover.layout_as_root(
             size(
                 AvailableSpace::Definite(width.max(px(0.))),
@@ -566,8 +656,7 @@ impl GitGraph {
             window,
             cx,
         );
-        let left = bounds
-            .left()
+        let left = (bounds.center().x - popover_size.width / 2.)
             .min(viewport.width - popover_size.width - margin)
             .max(margin);
         let top = if place_above {
@@ -579,9 +668,10 @@ impl GitGraph {
     }
 
     fn render_author_group(
-        &self,
         index: usize,
         group: &AuthorGroup,
+        expanded: bool,
+        selected_authors: &HashSet<Author>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some((first, _)) = group.members.first() else {
@@ -592,8 +682,7 @@ impl GitGraph {
         let focused = colors.border_focused;
         let selected = colors.element_selected;
         let expandable = group.members.len() > 1;
-        let expanded = self.author_filter.expanded.contains(first);
-        let state = group.state(&self.author_filter.selected);
+        let state = group.state(selected_authors);
         let disclosure_width = rems(1.375);
 
         let group_author = first.clone();
@@ -603,7 +692,8 @@ impl GitGraph {
             .child(
                 h_flex()
                     .id("author-group-row")
-                    .h_8()
+                    .debug_selector(move || format!("author-group-row-{index}"))
+                    .h(ROW_HEIGHT)
                     .w_full()
                     .rounded_sm()
                     .when(state != ToggleState::Unselected, |row| row.bg(selected))
@@ -624,9 +714,9 @@ impl GitGraph {
                                 })
                                 .size(IconSize::XSmall)
                                 .color(if expandable {
-                                    Color::Muted
+                                    Color::Default
                                 } else {
-                                    Color::Disabled
+                                    Color::Placeholder
                                 }),
                             )
                             .when(expandable, |disclosure| {
@@ -681,64 +771,54 @@ impl GitGraph {
                             })),
                     ),
             )
-            .when(expanded && expandable, |group_element| {
+            .when(expanded, |group_element| {
                 group_element.child(
-                    h_flex()
+                    v_flex()
                         .relative()
-                        .pl(disclosure_width)
+                        .w_full()
+                        .children(group.members.iter().enumerate().map(
+                            |(member_index, (author, count))| {
+                                let state = ToggleState::from(selected_authors.contains(author));
+                                let option = author_option(
+                                    ("author-member", member_index),
+                                    state,
+                                    author,
+                                    *count,
+                                    true,
+                                    cx,
+                                );
+                                let author = author.clone();
+                                option
+                                    .debug_selector(move || {
+                                        format!("author-member-{index}-{member_index}")
+                                    })
+                                    .flex_none()
+                                    .w_full()
+                                    .pl(disclosure_width)
+                                    .rounded_sm()
+                                    .when(state == ToggleState::Selected, |row| row.bg(selected))
+                                    .hover(move |row| row.bg(hover))
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, window, cx| {
+                                            if event.is_right_click() {
+                                                return;
+                                            }
+                                            if !this.author_filter.selected.remove(&author) {
+                                                this.author_filter.selected.insert(author.clone());
+                                            }
+                                            this.update_author_filter(window, cx);
+                                        },
+                                    ))
+                            },
+                        ))
                         .child(
                             div()
                                 .absolute()
                                 .top_0()
-                                .bottom(rems(1.25))
+                                .bottom(ROW_HEIGHT / 2.)
                                 .left(disclosure_width / 2.)
                                 .w(px(1.))
                                 .bg(cx.theme().colors().border_variant),
-                        )
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .children(group.members.iter().enumerate().map(
-                                    |(member_index, (author, count))| {
-                                        let state = ToggleState::from(
-                                            self.author_filter.selected.contains(author),
-                                        );
-                                        let option = author_option(
-                                            ("author-member", member_index),
-                                            state,
-                                            author,
-                                            *count,
-                                            true,
-                                            cx,
-                                        );
-                                        let author = author.clone();
-                                        option
-                                            .debug_selector(move || {
-                                                format!("author-member-{index}-{member_index}")
-                                            })
-                                            .flex_none()
-                                            .w_full()
-                                            .rounded_sm()
-                                            .when(state == ToggleState::Selected, |row| {
-                                                row.bg(selected)
-                                            })
-                                            .hover(move |row| row.bg(hover))
-                                            .on_click(cx.listener(
-                                                move |this, event: &ClickEvent, window, cx| {
-                                                    if event.is_right_click() {
-                                                        return;
-                                                    }
-                                                    if !this.author_filter.selected.remove(&author)
-                                                    {
-                                                        this.author_filter
-                                                            .selected
-                                                            .insert(author.clone());
-                                                    }
-                                                    this.update_author_filter(window, cx);
-                                                },
-                                            ))
-                                    },
-                                )),
                         ),
                 )
             })
@@ -755,9 +835,8 @@ fn author_option(
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
     let focused = cx.theme().colors().border_focused;
-    let show_email = is_member && !author.email.is_empty();
-    let identity: SharedString = if show_email {
-        format!("{} <{}>", author.name, author.email).into()
+    let identity = if is_member && !author.email.is_empty() {
+        format!("{}({})", author.name, author.email).into()
     } else {
         author.name.clone()
     };
@@ -774,37 +853,26 @@ fn author_option(
         .focus_visible(move |style| style.border_1().border_color(focused))
         .flex_1()
         .min_w_0()
-        .h(if is_member { rems(2.5) } else { rems(2.) })
+        .h(ROW_HEIGHT)
         .pr_2()
         .gap_1()
         .cursor_pointer()
-        .tooltip(move |_, cx| Tooltip::simple(identity.clone(), cx))
         .child(
             Checkbox::new("checkbox", state)
                 .elevation(ElevationIndex::ElevatedSurface)
                 .visualization_only(true),
         )
         .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    Label::new(author.name.clone())
-                        .size(LabelSize::Small)
-                        .truncate(),
-                )
-                .when(show_email, |label| {
-                    label.child(
-                        Label::new(author.email.clone())
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted)
-                            .truncate(),
-                    )
-                }),
+            div().flex_1().min_w_0().child(
+                Label::new(identity.clone())
+                    .size(LabelSize::Small)
+                    .truncate(),
+            ),
         )
         .child(
             Label::new(count.to_string())
                 .size(LabelSize::Small)
                 .color(Color::Muted),
         )
+        .tooltip(move |_, cx| Tooltip::simple(identity.clone(), cx))
 }
