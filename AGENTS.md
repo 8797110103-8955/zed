@@ -176,10 +176,7 @@ Fork commit messages exist so that, when merging upstream, fork changes can be f
 # Crash Investigation
 
 ## Sentry Integration
-- Crash investigation prompts: `.factory/prompts/crash/investigate.md`
-- Crash fix prompts: `.factory/prompts/crash/fix.md`
 - Fetch crash reports: `script/sentry-fetch <issue-id>`
-- Generate investigation prompt from crash: `script/crash-to-prompt <issue-id>`
 
 # Rules Hygiene
 

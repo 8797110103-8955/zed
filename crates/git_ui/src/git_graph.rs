@@ -79,13 +79,12 @@ use workspace::{
     notifications::DetachAndPromptErr,
 };
 
-const COMMIT_CIRCLE_RADIUS: Pixels = px(4.5);
-const COMMIT_CIRCLE_STROKE_WIDTH: Pixels = px(1.5);
-const COMMIT_CIRCLE_HALO_WIDTH: Pixels = px(2.0);
+const COMMIT_CIRCLE_RADIUS: Pixels = px(3.3);
+const REF_CIRCLE_RADIUS: Pixels = px(4.0);
 const LANE_WIDTH: Pixels = px(18.0);
 const LEFT_PADDING: Pixels = px(12.0);
-const LINE_WIDTH: Pixels = px(2.0);
-const QUARTER_CIRCLE_CONTROL_RATIO: f32 = 0.552;
+const LINE_WIDTH: Pixels = px(1.45);
+const LINE_OPACITY: f32 = 0.86;
 const RESIZE_HANDLE_WIDTH: f32 = 8.0;
 const COPIED_STATE_DURATION: Duration = Duration::from_secs(2);
 const COMMIT_TAG_LIST_WIDTH_IN_REMS: Rems = rems(10.);
@@ -977,6 +976,17 @@ enum CommitLineSegment {
     },
 }
 
+impl CommitLineSegment {
+    fn end_position(&self, column: usize) -> (usize, usize) {
+        match *self {
+            Self::Straight { to_row } => (to_row, column),
+            Self::Curve {
+                to_column, on_row, ..
+            } => (on_row, to_column),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct CommitLine {
     #[cfg(test)]
@@ -990,33 +1000,26 @@ struct CommitLine {
 }
 
 impl CommitLine {
-    fn get_first_visible_segment_idx(&self, first_visible_row: usize) -> Option<(usize, usize)> {
-        if first_visible_row > self.full_interval.end {
-            return None;
-        } else if first_visible_row <= self.full_interval.start {
-            return Some((0, self.child_column));
-        }
+    fn direct_end_column(&self) -> Option<usize> {
+        let mut turns = self.segments.iter().filter_map(|segment| match segment {
+            CommitLineSegment::Curve { to_column, .. } => Some(*to_column),
+            CommitLineSegment::Straight { .. } => None,
+        });
+        let end_column = turns.next().unwrap_or(self.child_column);
+        // Multiple turns indicate a detour around commits already occupying the destination lane.
+        turns.next().is_none().then_some(end_column)
+    }
 
-        let mut current_column = self.child_column;
-
-        for (idx, segment) in self.segments.iter().enumerate() {
-            match segment {
-                CommitLineSegment::Straight { to_row } => {
-                    if *to_row >= first_visible_row {
-                        return Some((idx, current_column));
-                    }
-                }
-                CommitLineSegment::Curve {
-                    to_column, on_row, ..
-                } => {
-                    if *on_row >= first_visible_row {
-                        return Some((idx, current_column));
-                    }
-                    current_column = *to_column;
-                }
+    fn first_visible_segment(&self, first_visible_row: usize) -> Option<(usize, usize, usize)> {
+        let mut row = self.full_interval.start;
+        let mut column = self.child_column;
+        for (index, segment) in self.segments.iter().enumerate() {
+            let (end_row, end_column) = segment.end_position(column);
+            if end_row >= first_visible_row {
+                return Some((index, row, column));
             }
+            (row, column) = (end_row, end_column);
         }
-
         None
     }
 }
@@ -1475,33 +1478,39 @@ fn paint_dashed_connector(
 }
 
 fn draw_commit_circle(
-    center_x: Pixels,
-    center_y: Pixels,
+    center: Point<Pixels>,
+    radius: Pixels,
     color: Hsla,
     background: Hsla,
     is_merge: bool,
     window: &mut Window,
 ) {
-    // Mask crossing edges with the effective row background, including on selection.
-    fill_circle(
-        center_x,
-        center_y,
-        COMMIT_CIRCLE_RADIUS + COMMIT_CIRCLE_HALO_WIDTH,
-        background,
-        window,
-    );
-
-    fill_circle(center_x, center_y, COMMIT_CIRCLE_RADIUS, color, window);
+    fill_circle(center.x, center.y, radius + LINE_WIDTH / 2., color, window);
 
     if is_merge {
         fill_circle(
-            center_x,
-            center_y,
-            COMMIT_CIRCLE_RADIUS - COMMIT_CIRCLE_STROKE_WIDTH,
+            center.x,
+            center.y,
+            radius - LINE_WIDTH / 2.,
             background,
             window,
         );
     }
+}
+
+fn append_commit_curve(path: &mut PathBuilder, start: Point<Pixels>, end: Point<Pixels>) {
+    let vertical_distance = (end.y - start.y).abs();
+    let lane_distance = (end.x - start.x).abs();
+    // Scale the vertical handles with the span so long edges leave and enter
+    // their lanes gradually. Limit their reach to keep the middle rounded.
+    let bend =
+        (vertical_distance - lane_distance).clamp(vertical_distance * 0.5, vertical_distance * 0.8);
+    let bend = if start.y <= end.y { bend } else { -bend };
+    path.cubic_bezier_to(
+        end,
+        point(start.x, start.y + bend),
+        point(end.x, end.y - bend),
+    );
 }
 
 fn paint_filtered_edge(
@@ -1520,22 +1529,20 @@ fn paint_filtered_edge(
     };
     let start = position(edge.child_row, edge.child_lane);
     let end = position(edge.parent_row, edge.parent_lane);
-    let bend = (row_height / 2.).min((end.y - start.y).abs() / 2.);
-    let bend = if start.y <= end.y { bend } else { -bend };
     let mut path = PathBuilder::stroke(LINE_WIDTH);
     if edge.skipped_commits {
         path = path.dash_array(&[px(3.), px(3.)]);
     }
     path.move_to(start);
-    path.cubic_bezier_to(
-        end,
-        point(start.x, start.y + bend),
-        point(end.x, end.y - bend),
-    );
+    append_commit_curve(&mut path, start, end);
     if let Ok(path) = path.build() {
         window.paint_path(
             path,
-            color.opacity(if edge.skipped_commits { 0.57 } else { 0.86 }),
+            color.opacity(if edge.skipped_commits {
+                0.57
+            } else {
+                LINE_OPACITY
+            }),
         );
     }
 }
@@ -4116,178 +4123,53 @@ impl GitGraph {
                         }
                     }
 
+                    let position = |row, lane| {
+                        point(
+                            lane_center_x(bounds, lane as f32),
+                            to_row_center(row, row_height, scroll_offset_y, bounds),
+                        )
+                    };
+
                     for line in commit_lines {
-                        let Some((start_segment_idx, start_column)) =
-                            line.get_first_visible_segment_idx(first_visible_row)
+                        let mut path = PathBuilder::stroke(LINE_WIDTH);
+                        if let Some(end_column) = line.direct_end_column() {
+                            let start = position(line.full_interval.start, line.child_column);
+                            let end = position(line.full_interval.end, end_column);
+                            path.move_to(start);
+                            append_commit_curve(&mut path, start, end);
+                            lines.entry(line.color_idx).or_default().push(path);
+                            continue;
+                        }
+
+                        let Some((segment_index, start_row, mut column)) =
+                            line.first_visible_segment(first_visible_row)
                         else {
                             continue;
                         };
 
-                        let line_x = lane_center_x(bounds, start_column as f32);
+                        let mut start = position(start_row, column);
+                        path.move_to(start);
 
-                        let start_row = line.full_interval.start as i32 - first_visible_row as i32;
-
-                        let from_y =
-                            bounds.origin.y + start_row as f32 * row_height + row_height / 2.0
-                                - vertical_scroll_offset
-                                + COMMIT_CIRCLE_RADIUS;
-
-                        let mut current_row = from_y;
-                        let mut current_column = line_x;
-
-                        let mut builder = PathBuilder::stroke(LINE_WIDTH);
-                        builder.move_to(point(line_x, from_y));
-
-                        let segments = &line.segments[start_segment_idx..];
-                        let desired_curve_height = row_height / 2.;
-                        let desired_curve_width = LANE_WIDTH * 0.7;
-
-                        for (segment_idx, segment) in segments.iter().enumerate() {
-                            let is_last = segment_idx + 1 == segments.len();
-
+                        for segment in &line.segments[segment_index..] {
+                            let (end_row, end_column) = segment.end_position(column);
+                            let end = position(end_row, end_column);
                             match segment {
-                                CommitLineSegment::Straight { to_row } => {
-                                    let mut dest_row = to_row_center(
-                                        to_row - first_visible_row,
-                                        row_height,
-                                        vertical_scroll_offset,
-                                        bounds,
-                                    );
-                                    if is_last {
-                                        dest_row -= COMMIT_CIRCLE_RADIUS;
-                                    }
-
-                                    let dest_point = point(current_column, dest_row);
-
-                                    current_row = dest_point.y;
-                                    builder.line_to(dest_point);
-                                    builder.move_to(dest_point);
-                                }
-                                CommitLineSegment::Curve {
-                                    to_column,
-                                    on_row,
-                                    curve_kind,
-                                } => {
-                                    let mut to_column = lane_center_x(bounds, *to_column as f32);
-
-                                    let mut to_row = to_row_center(
-                                        *on_row - first_visible_row,
-                                        row_height,
-                                        vertical_scroll_offset,
-                                        bounds,
-                                    );
-
-                                    // This means that this branch was a checkout
-                                    let going_right = to_column > current_column;
-                                    let column_shift = if going_right {
-                                        COMMIT_CIRCLE_RADIUS + COMMIT_CIRCLE_STROKE_WIDTH
-                                    } else {
-                                        -COMMIT_CIRCLE_RADIUS - COMMIT_CIRCLE_STROKE_WIDTH
-                                    };
-
-                                    match curve_kind {
-                                        CurveKind::Checkout => {
-                                            if is_last {
-                                                to_column -= column_shift;
-                                            }
-
-                                            let available_curve_width =
-                                                (to_column - current_column).abs();
-                                            let available_curve_height =
-                                                (to_row - current_row).abs();
-                                            let curve_width =
-                                                desired_curve_width.min(available_curve_width);
-                                            let curve_height =
-                                                desired_curve_height.min(available_curve_height);
-                                            let signed_curve_width = if going_right {
-                                                curve_width
-                                            } else {
-                                                -curve_width
-                                            };
-                                            let curve_start =
-                                                point(current_column, to_row - curve_height);
-                                            let curve_end =
-                                                point(current_column + signed_curve_width, to_row);
-                                            builder.move_to(point(current_column, current_row));
-                                            builder.line_to(curve_start);
-                                            builder.cubic_bezier_to(
-                                                curve_end,
-                                                point(
-                                                    current_column,
-                                                    curve_start.y
-                                                        + curve_height
-                                                            * QUARTER_CIRCLE_CONTROL_RATIO,
-                                                ),
-                                                point(
-                                                    curve_end.x
-                                                        - signed_curve_width
-                                                            * QUARTER_CIRCLE_CONTROL_RATIO,
-                                                    to_row,
-                                                ),
-                                            );
-                                            builder.line_to(point(to_column, to_row));
-                                        }
-                                        CurveKind::Merge => {
-                                            if is_last {
-                                                to_row -= COMMIT_CIRCLE_RADIUS;
-                                            }
-
-                                            let merge_start = point(
-                                                current_column + column_shift,
-                                                current_row - COMMIT_CIRCLE_RADIUS,
-                                            );
-                                            let available_curve_width =
-                                                (to_column - merge_start.x).abs();
-                                            let available_curve_height =
-                                                (to_row - merge_start.y).abs();
-                                            let curve_width =
-                                                desired_curve_width.min(available_curve_width);
-                                            let curve_height =
-                                                desired_curve_height.min(available_curve_height);
-                                            let signed_curve_width = if going_right {
-                                                curve_width
-                                            } else {
-                                                -curve_width
-                                            };
-                                            let curve_start = point(
-                                                to_column - signed_curve_width,
-                                                merge_start.y,
-                                            );
-                                            let curve_end =
-                                                point(to_column, merge_start.y + curve_height);
-                                            builder.move_to(merge_start);
-                                            builder.line_to(curve_start);
-                                            builder.cubic_bezier_to(
-                                                curve_end,
-                                                point(
-                                                    curve_start.x
-                                                        + signed_curve_width
-                                                            * QUARTER_CIRCLE_CONTROL_RATIO,
-                                                    merge_start.y,
-                                                ),
-                                                point(
-                                                    to_column,
-                                                    curve_end.y
-                                                        - curve_height
-                                                            * QUARTER_CIRCLE_CONTROL_RATIO,
-                                                ),
-                                            );
-                                            builder.line_to(point(to_column, to_row));
-                                        }
-                                    }
-                                    current_row = to_row;
-                                    current_column = to_column;
-                                    builder.move_to(point(current_column, current_row));
+                                CommitLineSegment::Straight { .. } => path.line_to(end),
+                                CommitLineSegment::Curve { .. } => {
+                                    append_commit_curve(&mut path, start, end);
                                 }
                             }
+                            start = end;
+                            column = end_column;
                         }
 
-                        builder.close();
-                        lines.entry(line.color_idx).or_default().push(builder);
+                        lines.entry(line.color_idx).or_default().push(path);
                     }
 
                     for (color_idx, builders) in lines {
-                        let line_color = accent_colors.color_for_index(color_idx as u32);
+                        let line_color = accent_colors
+                            .color_for_index(color_idx as u32)
+                            .opacity(LINE_OPACITY);
 
                         for builder in builders {
                             if let Ok(path) = builder.build() {
@@ -4315,19 +4197,24 @@ impl GitGraph {
                                 - vertical_scroll_offset;
 
                         let commit_x = lane_center_x(bounds, row.lane as f32);
+                        let has_refs = !row.data.ref_names.is_empty();
+                        let radius = if has_refs {
+                            REF_CIRCLE_RADIUS
+                        } else {
+                            COMMIT_CIRCLE_RADIUS
+                        };
 
-                        if paint_ref_connectors && !row.data.ref_names.is_empty() {
+                        if paint_ref_connectors && has_refs {
                             paint_dashed_connector(
                                 bounds.origin.x,
-                                commit_x - COMMIT_CIRCLE_RADIUS,
+                                commit_x - radius,
                                 row_y_center,
                                 row_color.opacity(0.5),
                                 window,
                             );
                         }
 
-                        // Match the node halo to the row's effective background so
-                        // the ring blends seamlessly on hovered/selected rows.
+                        // Mask the line inside hollow nodes with the effective row background.
                         let node_background = if selected_entry_idx == Some(absolute_row_idx)
                             || context_menu_target_index == Some(absolute_row_idx)
                         {
@@ -4339,8 +4226,8 @@ impl GitGraph {
                         };
 
                         draw_commit_circle(
-                            commit_x,
-                            row_y_center,
+                            point(commit_x, row_y_center),
+                            radius,
                             row_color,
                             node_background,
                             row.data.parents.len() > 1,

@@ -704,7 +704,7 @@ impl TypeScriptLspAdapter {
         let message = format!(
             "{} uses TypeScript {version}. Zed only supports TypeScript {MINIMUM_TYPESCRIPT_MAJOR_VERSION} and newer, \
             so some syntax and diagnostics may differ from your build. Upgrade the project to \
-            typescript@{MINIMUM_TYPESCRIPT_MAJOR_VERSION} or configure a compatible tsgo binary.",
+            typescript@{MINIMUM_TYPESCRIPT_MAJOR_VERSION}.",
             directory.display()
         );
         cx.update(|cx| delegate.show_notification(&message, cx));
@@ -758,7 +758,6 @@ impl LspInstaller for TypeScriptLspAdapter {
         _: Option<Toolchain>,
         cx: &AsyncApp,
     ) -> Option<LanguageServerBinary> {
-        let environment = delegate.shell_env().await;
         // Mirror Node's resolution: the nearest `node_modules/typescript` is the
         // project's compiler. Parent directories are only searched up to the
         // repository root (monorepos hoist dependencies there); outside a
@@ -776,24 +775,17 @@ impl LspInstaller for TypeScriptLspAdapter {
             if let Some(version) = self.installed_typescript_version(directory).await {
                 if version.major < MINIMUM_TYPESCRIPT_MAJOR_VERSION {
                     self.warn_unsupported_project_version(directory, &version, delegate, cx);
-                    break;
+                    return None;
                 }
-                if let Some(mut binary) = self.native_binary(directory).await {
-                    binary.env = Some(environment);
-                    return Some(binary);
-                }
-                break;
+                let mut binary = self.native_binary(directory).await?;
+                binary.env = Some(delegate.shell_env().await);
+                return Some(binary);
             }
             if directory == search_root {
                 break;
             }
         }
-        let path = delegate.which("tsgo".as_ref()).await?;
-        Some(LanguageServerBinary {
-            path,
-            arguments: typescript_server_binary_arguments(),
-            env: Some(environment),
-        })
+        None
     }
 
     fn check_if_version_installed(
@@ -1023,7 +1015,6 @@ mod tests {
         root: std::path::PathBuf,
         executor: BackgroundExecutor,
         notifications: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
-        system_binary: Option<std::path::PathBuf>,
         download_directory: Option<std::path::PathBuf>,
     }
 
@@ -1077,8 +1068,8 @@ mod tests {
             Ok(None)
         }
 
-        async fn which(&self, _: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
-            self.system_binary.clone()
+        async fn which(&self, command: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+            (command == "tsgo").then(|| path!("/system/tsgo").into())
         }
 
         async fn shell_env(&self) -> collections::HashMap<String, String> {
@@ -1133,7 +1124,6 @@ mod tests {
                 root: root.into(),
                 executor: cx.executor(),
                 notifications: notifications.clone(),
-                system_binary: None,
                 download_directory: None,
             })
         };
@@ -1145,26 +1135,6 @@ mod tests {
             .expect("project TypeScript 7 binary");
         assert_eq!(binary.path, native_binary);
         assert!(notifications.lock().is_empty());
-
-        let system_binary = std::path::PathBuf::from(path!("/system/tsgo"));
-        for (root, expected) in [
-            (path!("/outer/repo/native"), native_binary.clone()),
-            (path!("/outer/repo/plain"), system_binary.clone()),
-        ] {
-            let delegate: std::sync::Arc<dyn language::LspAdapterDelegate> =
-                std::sync::Arc::new(FakeTypeScriptDelegate {
-                    root: root.into(),
-                    executor: cx.executor(),
-                    notifications: notifications.clone(),
-                    system_binary: Some(system_binary.clone()),
-                    download_directory: None,
-                });
-            let binary = adapter
-                .check_if_user_installed(&delegate, None, &async_cx)
-                .await
-                .expect("existing project or system binary");
-            assert_eq!(binary.path, expected);
-        }
 
         let legacy = delegate_for(path!("/outer/repo/legacy"));
         for _ in 0..2 {
@@ -1184,7 +1154,7 @@ mod tests {
                 .check_if_user_installed(&delegate_for(path!("/outer/repo/plain")), None, &async_cx)
                 .await
                 .is_none(),
-            "TypeScript outside the repository must be ignored"
+            "TypeScript outside the repository and tsgo on PATH must be ignored"
         );
 
         fs.insert_tree(
@@ -1218,7 +1188,7 @@ mod tests {
         use language::DynLspInstaller as _;
         use std::sync::Arc;
 
-        for (system, cached, allow_binary_download) in [
+        for (project_installed, cached, allow_binary_download) in [
             (true, false, true),
             (false, true, true),
             (false, true, false),
@@ -1226,33 +1196,41 @@ mod tests {
             (false, false, true),
         ] {
             let fs = FakeFs::new(cx.executor());
-            fs.insert_tree(Path::new(path!("/project")), json!({".git": {}}))
-                .await;
+            let project_directory = Path::new(path!("/project"));
+            fs.insert_tree(project_directory, json!({".git": {}})).await;
             let cache_directory = Path::new(path!("/server-cache"));
+            let project_binary_path =
+                native_typescript_binary(&project_directory.join("node_modules"))
+                    .expect("supported platform");
             let cached_path = native_typescript_binary(&cache_directory.join("node_modules"))
                 .expect("supported platform");
-            if cached {
+            for (installed, directory, binary_path) in [
+                (project_installed, project_directory, &project_binary_path),
+                (cached, cache_directory, &cached_path),
+            ] {
+                if !installed {
+                    continue;
+                }
                 fs.insert_tree(
-                    cache_directory,
+                    directory,
                     json!({
                         "node_modules": {"typescript": {"package.json": r#"{"version":"7.0.2"}"#}}
                     }),
                 )
                 .await;
-                fs::Fs::create_dir(fs.as_ref(), cached_path.parent().expect("binary directory"))
+                fs::Fs::create_dir(fs.as_ref(), binary_path.parent().expect("binary directory"))
                     .await
                     .expect("create binary directory");
-                fs.insert_file(&cached_path, Vec::new()).await;
+                fs.insert_file(binary_path, Vec::new()).await;
             }
             let node = node_runtime::PackageManagerRuntime::unavailable();
             let mut node_errors = node.node_runtime().errors();
             let adapter = Arc::new(TypeScriptLspAdapter::new(node, fs));
             let delegate: Arc<dyn language::LspAdapterDelegate> =
                 Arc::new(FakeTypeScriptDelegate {
-                    root: Path::new(path!("/project")).into(),
+                    root: project_directory.into(),
                     executor: cx.executor(),
                     notifications: Arc::default(),
-                    system_binary: system.then(|| Path::new(path!("/system/tsgo")).into()),
                     download_directory: Some(cache_directory.into()),
                 });
             let cached_binary = Arc::new(futures::lock::Mutex::new(None));
@@ -1273,16 +1251,16 @@ mod tests {
                 node_errors.borrow().is_none(),
                 "lookup must not probe Node or install tools"
             );
-            if system || cached {
-                let expected = if system {
-                    Path::new(path!("/system/tsgo")).into()
+            if project_installed || cached {
+                let expected = if project_installed {
+                    project_binary_path
                 } else {
                     cached_path
                 };
                 assert_eq!(binary.expect("existing tool").path, expected);
                 assert_eq!(
                     installer.is_some(),
-                    !system && allow_binary_download,
+                    !project_installed && allow_binary_download,
                     "only servers Zed downloaded are checked for updates, and only when downloads are allowed"
                 );
                 drop(installer);

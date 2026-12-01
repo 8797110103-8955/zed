@@ -24,6 +24,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use workspace::Workspace;
+pub use zed_actions::auto_update::Check;
 
 const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-updated-notification";
 
@@ -34,8 +35,6 @@ const REMOTE_SERVER_CACHE_LIMIT: usize = 5;
 actions!(
     auto_update,
     [
-        /// Checks for available updates.
-        Check,
         /// Dismisses the update error message.
         DismissMessage,
         /// Opens the release notes for the current version in a browser.
