@@ -1,6 +1,7 @@
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
 
-mod author_filter;
+#[path = "git_graph_author_filter.rs"]
+mod git_graph_author_filter;
 
 use crate::{
     commit_context_menu::{
@@ -14,7 +15,6 @@ use crate::{
     git_timestamp::format_git_timestamp,
     remote_web_link::{RemoteWebLink, remote_web_links},
 };
-use author_filter::{AuthorFilter, FilteredEdge};
 use collections::{BTreeMap, HashMap, IndexSet};
 use editor::Editor;
 use file_icons::FileIcons;
@@ -25,6 +25,7 @@ use git::{
     },
     status::{FileStatus, StatusCode, TrackedStatus},
 };
+use git_graph_author_filter::{AuthorFilter, FilteredEdge};
 use gpui::{
     Action, Anchor, AnyElement, App, Bounds, ClickEvent, ClipboardItem, DefiniteLength,
     DismissEvent, Div, DragMoveEvent, ElementId, Empty, Entity, EventEmitter, FocusHandle,
@@ -1021,6 +1022,8 @@ struct CommitLineKey {
 }
 
 struct GraphData {
+    primary_lane_reserved: bool,
+    next_primary_commit: Option<Oid>,
     lane_states: SmallVec<[LaneState; 8]>,
     lane_colors: HashMap<ActiveLaneIdx, BranchColor>,
     parent_to_lanes: HashMap<Oid, SmallVec<[usize; 1]>>,
@@ -1037,6 +1040,8 @@ struct GraphData {
 impl GraphData {
     fn new(accent_colors_count: usize) -> Self {
         GraphData {
+            primary_lane_reserved: false,
+            next_primary_commit: None,
             lane_states: SmallVec::default(),
             lane_colors: HashMap::default(),
             parent_to_lanes: HashMap::default(),
@@ -1052,6 +1057,8 @@ impl GraphData {
     }
 
     fn clear(&mut self) {
+        self.primary_lane_reserved = false;
+        self.next_primary_commit = None;
         self.lane_states.clear();
         self.lane_colors.clear();
         self.parent_to_lanes.clear();
@@ -1064,10 +1071,19 @@ impl GraphData {
         self.max_lanes = 0;
     }
 
+    fn reserve_primary_lane(&mut self, head: Oid) {
+        self.primary_lane_reserved = true;
+        self.next_primary_commit = Some(head);
+        self.lane_states.push(LaneState::Empty);
+        self.get_lane_color(0);
+    }
+
     fn first_empty_lane_idx(&mut self) -> ActiveLaneIdx {
         self.lane_states
             .iter()
-            .position(LaneState::is_empty)
+            .enumerate()
+            .skip(usize::from(self.primary_lane_reserved))
+            .find_map(|(index, lane)| lane.is_empty().then_some(index))
             .unwrap_or_else(|| {
                 self.lane_states.push(LaneState::Empty);
                 self.lane_states.len() - 1
@@ -1090,12 +1106,15 @@ impl GraphData {
         for commit in commits.iter() {
             let commit_row = self.commits.len();
 
-            let commit_lane = self
-                .parent_to_lanes
-                .get(&commit.sha)
-                .and_then(|lanes| lanes.iter().min().copied());
-
-            let commit_lane = commit_lane.unwrap_or_else(|| self.first_empty_lane_idx());
+            let commit_lane = if self.next_primary_commit == Some(commit.sha) {
+                self.next_primary_commit = commit.parents.first().copied();
+                0
+            } else {
+                self.parent_to_lanes
+                    .get(&commit.sha)
+                    .and_then(|lanes| lanes.iter().min().copied())
+                    .unwrap_or_else(|| self.first_empty_lane_idx())
+            };
 
             let commit_color = self.get_lane_color(commit_lane);
 
@@ -1655,6 +1674,9 @@ pub struct GitGraph {
     commit_details_message_collapsed: bool,
     changed_files_expanded_dirs: HashMap<RepoPath, bool>,
     pending_select_sha: Option<Oid>,
+    keep_scroll_on_selection_restore: bool,
+    graph_head: Option<(Option<SharedString>, Oid)>,
+    pending_head_scroll: Option<Oid>,
     nav_history: Option<ItemNavHistory>,
 }
 
@@ -1677,6 +1699,7 @@ impl GitGraph {
 
     fn clear_selection(&mut self) {
         self.pending_select_sha = None;
+        self.keep_scroll_on_selection_restore = false;
         self.selected_entry_idx = None;
         self.selected_commit_sha = None;
         self.selected_commit_diff = None;
@@ -1689,8 +1712,21 @@ impl GitGraph {
 
     fn pending_selection_not_found(&mut self) {
         self.pending_select_sha = None;
+        self.keep_scroll_on_selection_restore = false;
         if self.selected_entry_idx.is_none() {
             self.clear_selection();
+        }
+    }
+
+    fn restore_pending_selection(&mut self, row: usize, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.keep_scroll_on_selection_restore)
+            && self.pending_select_sha == self.selected_commit_sha
+        {
+            self.pending_select_sha = None;
+            self.selected_entry_idx = Some(row);
+            cx.notify();
+        } else {
+            self.select_entry(row, ScrollStrategy::Nearest, cx);
         }
     }
 
@@ -1994,6 +2030,9 @@ impl GitGraph {
             commit_details_message_collapsed: false,
             changed_files_expanded_dirs: HashMap::default(),
             pending_select_sha: None,
+            keep_scroll_on_selection_restore: false,
+            graph_head: None,
+            pending_head_scroll: None,
             nav_history: None,
         };
 
@@ -2021,7 +2060,7 @@ impl GitGraph {
                             match pending_sha_index {
                                 Some(index) => {
                                     if let Some(row) = self.row_for_graph_index(index) {
-                                        self.select_entry(row, ScrollStrategy::Nearest, cx);
+                                        self.restore_pending_selection(row, cx);
                                     }
                                 }
                                 None => self.pending_selection_not_found(),
@@ -2044,17 +2083,11 @@ impl GitGraph {
 
                         if let Some(pending_selection_index) =
                             repository.update(cx, |repository, cx| {
-                                let GraphDataResponse {
-                                    commits,
-                                    is_loading,
-                                    error: _,
-                                } = repository.graph_data(
-                                    source.clone(),
-                                    *order,
+                                let (_, is_loading) = self.load_graph_commits(
+                                    repository,
                                     old_count..*commit_count,
                                     cx,
                                 );
-                                self.graph_data.add_commits(commits);
 
                                 let pending_sha_index = self.pending_select_sha.and_then(|oid| {
                                     repository.get_graph_data(source.clone(), *order).and_then(
@@ -2070,7 +2103,7 @@ impl GitGraph {
                             })
                         {
                             if let Some(row) = self.row_for_graph_index(pending_selection_index) {
-                                self.select_entry(row, ScrollStrategy::Nearest, cx);
+                                self.restore_pending_selection(row, cx);
                             }
                         }
 
@@ -2082,7 +2115,15 @@ impl GitGraph {
                 self.invalidate_state(cx);
             }
             RepositoryEvent::RemotesChanged => cx.notify(),
-            RepositoryEvent::HeadChanged | RepositoryEvent::BranchListChanged => {
+            RepositoryEvent::HeadChanged => {
+                let repository = repository.read(cx);
+                let previous_head = self.graph_head.clone();
+                self.update_graph_head(repository);
+                if repository.scan_id > 1 || previous_head != self.graph_head {
+                    self.invalidate_state(cx);
+                }
+            }
+            RepositoryEvent::BranchListChanged => {
                 // Only invalidate if we scanned atleast once,
                 // meaning we are not inside the initial repo loading state
                 // NOTE: this fixes an loading performance regression
@@ -2104,12 +2145,54 @@ impl GitGraph {
     fn fetch_initial_graph_data(&mut self, cx: &mut App) {
         if let Some(repository) = self.get_repository(cx) {
             repository.update(cx, |repository, cx| {
-                let commits = repository
-                    .graph_data(self.log_source.clone(), self.log_order, 0..usize::MAX, cx)
-                    .commits;
-                self.graph_data.add_commits(commits);
+                self.load_graph_commits(repository, 0..usize::MAX, cx);
             });
         }
+    }
+
+    fn update_graph_head(&mut self, repository: &Repository) {
+        let head = if self.log_source == LogSource::All {
+            let branch = repository.branch.as_ref();
+            branch
+                .and_then(|branch| branch.most_recent_commit.as_ref())
+                .map(|commit| &commit.sha)
+                .or_else(|| repository.head_commit.as_ref().map(|commit| &commit.sha))
+                .and_then(|sha| sha.parse().ok())
+                .map(|sha| (branch.map(|branch| branch.ref_name.clone()), sha))
+        } else {
+            None
+        };
+        if let (Some((old_branch, old_sha)), Some((branch, sha))) = (&self.graph_head, &head)
+            && (old_branch != branch || (branch.is_none() && old_sha != sha))
+        {
+            self.pending_head_scroll = Some(*sha);
+            self.keep_scroll_on_selection_restore = true;
+        }
+        self.graph_head = head;
+    }
+
+    fn load_graph_commits(
+        &mut self,
+        repository: &mut Repository,
+        range: Range<usize>,
+        cx: &mut Context<Repository>,
+    ) -> (usize, bool) {
+        if self.graph_data.commits.is_empty() {
+            self.update_graph_head(repository);
+            if self.log_order != LogOrder::ReverseChronological
+                && !self.graph_data.primary_lane_reserved
+                && let Some((_, head)) = self.graph_head
+            {
+                self.graph_data.reserve_primary_lane(head);
+            }
+        }
+        let GraphDataResponse {
+            commits,
+            is_loading,
+            error: _,
+        } = repository.graph_data(self.log_source.clone(), self.log_order, range, cx);
+        self.graph_data.add_commits(commits);
+        (commits.len(), is_loading)
     }
 
     fn get_repository(&self, cx: &App) -> Option<Entity<Repository>> {
@@ -2768,6 +2851,7 @@ impl GitGraph {
         let sha = commit.data.sha;
 
         self.pending_select_sha = None;
+        self.keep_scroll_on_selection_restore = false;
         if self.selected_entry_idx == Some(idx) && self.selected_commit_sha == Some(sha) {
             return;
         }
@@ -2943,6 +3027,8 @@ impl GitGraph {
                 .contains_key(&repo_id)
         {
             self.repo_id = repo_id;
+            self.graph_head = None;
+            self.pending_head_scroll = None;
             self.clear_selection();
             self.invalidate_state(cx);
         }
@@ -4575,18 +4661,7 @@ impl GitGraph {
                 let (commit_count, is_loading) = if let Some(repository) = self.get_repository(cx) {
                     repository.update(cx, |repository, cx| {
                         // Start loading the graph data if we haven't started already
-                        let GraphDataResponse {
-                            commits,
-                            is_loading,
-                            error: _,
-                        } = repository.graph_data(
-                            self.log_source.clone(),
-                            self.log_order,
-                            0..usize::MAX,
-                            cx,
-                        );
-                        self.graph_data.add_commits(commits);
-                        (commits.len(), is_loading)
+                        self.load_graph_commits(repository, 0..usize::MAX, cx)
                     })
                 } else {
                     (0, false)
@@ -4723,6 +4798,28 @@ impl Render for GitGraph {
             self.search(query, cx);
         }
         let (commit_count, is_loading) = self.commit_count_and_loading_state(cx);
+        if let Some(sha) = self.pending_select_sha
+            && let Some(row) = self.row_for_sha(sha, cx)
+        {
+            self.restore_pending_selection(row, cx);
+        }
+        if let Some(head) = self.pending_head_scroll {
+            if let Some(row) = self.row_for_sha(head, cx) {
+                let offset = row
+                    .min(2)
+                    .min(self.visible_row_count(window, cx).saturating_sub(1));
+                self.table_interaction_state
+                    .read(cx)
+                    .scroll_handle
+                    .scroll_to_item_strict_with_offset(row, ScrollStrategy::Top, offset);
+                self.pending_head_scroll = None;
+            } else if matches!(
+                self.graph_data.max_commit_count,
+                AllCommitCount::FullyLoaded(_)
+            ) {
+                self.pending_head_scroll = None;
+            }
+        }
         self.refresh_author_snapshot(cx);
         let commit_count = self
             .author_filter
@@ -6809,6 +6906,71 @@ mod tests {
     fn selected_row_sha(graph: &GitGraph) -> Option<Oid> {
         let index = graph.selected_entry_idx?;
         Some(graph.displayed_commit(index)?.data.sha)
+    }
+
+    #[gpui::test]
+    async fn test_branch_switch_preserves_history_and_selection_and_scrolls_to_head(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let commits = (1..=48).rev().map(test_oid).collect::<Vec<_>>();
+        let (project, graph, cx) = open_git_graph_with_history(&fs, &commits, cx).await;
+        let dot_git = Path::new("/project/.git");
+        fs.set_branch_name(dot_git, Some("main"));
+        reload_git_graph(&project, &graph, cx).await;
+
+        let selected = commits[40];
+        graph.update(cx, |graph, cx| graph.select_commit_by_sha(selected, cx));
+        let head_row = 12;
+        let head = commits[head_row];
+        fs.with_git_state(dot_git, true, |state| {
+            state.branches.insert("topic".to_string());
+            state.current_branch_name = Some("topic".to_string());
+            state.refs.insert("HEAD".into(), head.to_string());
+        })
+        .expect("fake repository should exist");
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        graph.update(cx, |graph, cx| graph.commit_count_and_loading_state(cx));
+        cx.run_until_parked();
+
+        cx.draw(
+            point(px(0.), px(0.)),
+            gpui::size(px(1200.), px(360.)),
+            |_, _| graph.clone().into_any_element(),
+        );
+        graph.read_with(cx, |graph, cx| {
+            let graph_commits = &graph.graph_data.commits;
+            assert_eq!(
+                graph_commits
+                    .iter()
+                    .map(|entry| entry.data.sha)
+                    .collect::<Vec<_>>(),
+                commits,
+            );
+            assert!(graph_commits[..head_row].iter().all(|entry| entry.lane > 0));
+            assert!(
+                graph_commits[head_row..]
+                    .iter()
+                    .all(|entry| entry.lane == 0)
+            );
+            assert_eq!(selected_row_sha(graph), Some(selected));
+            let scroll = graph
+                .table_interaction_state
+                .read(cx)
+                .scroll_handle
+                .0
+                .borrow();
+            let content_height = scroll.last_item_size.expect("list layout").contents.height;
+            let row_height = content_height / commits.len() as f32;
+            assert_eq!(
+                scroll.base_handle.offset().y,
+                -(row_height * (head_row - 2))
+            );
+        });
     }
 
     #[gpui::test]

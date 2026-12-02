@@ -1435,6 +1435,44 @@ impl GitRepository for FakeGitRepository {
         future::ready(Ok(String::new())).boxed()
     }
 
+    fn staged_renames(
+        &self,
+    ) -> BoxFuture<'static, Result<HashMap<RepoPath, git::status::StagedRename>>> {
+        self.with_state_async(false, |state| {
+            let mut removed = state
+                .head_contents
+                .iter()
+                .filter(|(path, _)| !state.index_contents.contains_key(*path))
+                .collect::<Vec<_>>();
+            removed.sort_unstable_by_key(|(path, _)| *path);
+            let mut added = state
+                .index_contents
+                .iter()
+                .filter(|(path, _)| !state.head_contents.contains_key(*path))
+                .collect::<Vec<_>>();
+            added.sort_unstable_by_key(|(path, _)| *path);
+
+            let mut renames = HashMap::default();
+            for (destination, content) in added {
+                if let Some(index) = removed
+                    .iter()
+                    .position(|(_, original)| *original == content)
+                {
+                    let (source, _) = removed.remove(index);
+                    renames.insert(
+                        destination.clone(),
+                        git::status::StagedRename {
+                            source: source.clone(),
+                            diff_stat: Some(Default::default()),
+                        },
+                    );
+                }
+            }
+            Ok(renames)
+        })
+        .boxed()
+    }
+
     fn diff_stat(
         &self,
         diff: git::repository::DiffStatType,

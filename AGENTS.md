@@ -172,6 +172,7 @@ Fork commit messages exist so that, when merging upstream, fork changes can be f
 > [!IMPORTANT]
 > When merging, preserve the first two review-reminder lines at the top of `README.md`, leave `README.md` changes unstaged, and never remove the reminder.
 - When merging upstream, search the fork's commit messages (for example `git log --grep`) for the conflicting area, and read the matching commits together with their diffs before choosing a side.
+- If a merge has a `.proto` conflict, pause the merge. Compare both sides against the merge base and trace all related commits, schema changes, and affected code. Summarize what changed on each side and ask the user to decide how to resolve the conflict. Wait for their decision before resolving conflicts or continuing the merge.
 
 # Crash Investigation
 

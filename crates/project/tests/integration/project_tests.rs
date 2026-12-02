@@ -19002,6 +19002,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
                         added: 1,
                         deleted: 1,
                     }),
+                    staged_rename: None,
                 },
                 StatusEntry {
                     repo_path: repo_path("b.txt"),
@@ -19009,6 +19010,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
                     diff_stat: None,
                     staged_diff_stat: None,
                     unstaged_diff_stat: None,
+                    staged_rename: None,
                 },
                 StatusEntry {
                     repo_path: repo_path("d.txt"),
@@ -19022,6 +19024,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
                         added: 0,
                         deleted: 1,
                     }),
+                    staged_rename: None,
                 },
             ]
         );
@@ -19052,6 +19055,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
                         added: 1,
                         deleted: 1,
                     }),
+                    staged_rename: None,
                 },
                 StatusEntry {
                     repo_path: repo_path("b.txt"),
@@ -19059,6 +19063,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
                     diff_stat: None,
                     staged_diff_stat: None,
                     unstaged_diff_stat: None,
+                    staged_rename: None,
                 },
                 StatusEntry {
                     repo_path: repo_path("c.txt"),
@@ -19072,6 +19077,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
                         added: 1,
                         deleted: 1,
                     }),
+                    staged_rename: None,
                 },
                 StatusEntry {
                     repo_path: repo_path("d.txt"),
@@ -19085,6 +19091,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
                         added: 0,
                         deleted: 1,
                     }),
+                    staged_rename: None,
                 },
             ]
         );
@@ -19127,6 +19134,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
                     added: 0,
                     deleted: 1,
                 }),
+                staged_rename: None,
             }]
         );
     });
@@ -19177,6 +19185,7 @@ async fn test_git_repository_status_removes_directory_descendants(cx: &mut gpui:
                 diff_stat: None,
                 staged_diff_stat: None,
                 unstaged_diff_stat: None,
+                staged_rename: None,
             }]
         );
     });
@@ -19221,6 +19230,7 @@ async fn test_git_repository_status_removes_directory_descendants(cx: &mut gpui:
                 diff_stat: None,
                 staged_diff_stat: None,
                 unstaged_diff_stat: None,
+                staged_rename: None,
             }]
         );
     });
@@ -19378,6 +19388,7 @@ async fn test_git_status_postprocessing(cx: &mut gpui::TestAppContext) {
                     deleted: 0,
                 }),
                 unstaged_diff_stat: None,
+                staged_rename: None,
             }]
         )
     });
@@ -19589,6 +19600,7 @@ async fn test_repository_pending_ops_staging(
                     deleted: 0,
                 }),
                 unstaged_diff_stat: None,
+                staged_rename: None,
             }]
         );
     });
@@ -19704,6 +19716,7 @@ async fn test_repository_pending_ops_long_running_staging(
                     deleted: 0,
                 }),
                 unstaged_diff_stat: None,
+                staged_rename: None,
             }]
         );
     });
@@ -19831,6 +19844,7 @@ async fn test_repository_pending_ops_stage_all(
                     diff_stat: None,
                     staged_diff_stat: None,
                     unstaged_diff_stat: None,
+                    staged_rename: None,
                 },
                 StatusEntry {
                     repo_path: repo_path("b.txt"),
@@ -19838,6 +19852,7 @@ async fn test_repository_pending_ops_stage_all(
                     diff_stat: None,
                     staged_diff_stat: None,
                     unstaged_diff_stat: None,
+                    staged_rename: None,
                 },
             ]
         );

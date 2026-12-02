@@ -36,7 +36,7 @@ use extension::ExtensionHostProxy;
 use fs::FakeFs;
 use http_client::BlockedHttpClient;
 use language::LanguageRegistry;
-use node_runtime::NodeRuntime;
+use node_runtime::PackageManagerRuntime;
 use remote::{MockConnection, RemoteClient};
 use remote_server::{HeadlessAppState, HeadlessProject};
 
@@ -1743,7 +1743,7 @@ async fn test_ssh_branch_switch_does_not_fetch_history(
                 session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: Arc::new(BlockedHttpClient),
-                node_runtime: NodeRuntime::unavailable(),
+                node_runtime: PackageManagerRuntime::unavailable(),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -1821,12 +1821,21 @@ async fn test_ssh_branch_switch_does_not_fetch_history(
     assert_eq!(
         *history_sources.lock(),
         vec![Some(proto::GitLogSource {
-            source: Some(proto::git_log_source::Source::Branch("feature".to_string())),
+            source: Some(proto::git_log_source::Source::All(
+                proto::GitLogSourceAll {}
+            )),
         })]
     );
+    let graph = workspace_a
+        .read_with(cx_a, |workspace, cx| workspace.item_of_type::<GitGraph>(cx))
+        .expect("opening History should open the Git Graph");
+    let graph_commits = graph.read_with(cx_a, |graph, _| graph.initial_commit_data_for_test());
     assert_eq!(
-        panel.read_with(cx_a, |panel, _| panel.commit_history_shas()),
+        graph_commits
+            .iter()
+            .map(|commit| commit.sha)
+            .collect::<Vec<_>>(),
         commits.iter().map(|commit| commit.sha).collect::<Vec<_>>(),
-        "opening History loads the host's commits"
+        "opening the Git Graph loads the host's commits"
     );
 }

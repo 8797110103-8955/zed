@@ -629,6 +629,7 @@ impl EditorElement {
         }
         register_action(editor, window, hover_popover::hover);
         register_action(editor, window, Editor::reveal_in_finder);
+        register_action(editor, window, Editor::open_with_system);
         register_action(editor, window, Editor::copy_path);
         register_action(editor, window, Editor::copy_relative_path);
         register_action(editor, window, Editor::copy_file_name);

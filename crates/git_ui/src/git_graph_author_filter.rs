@@ -836,7 +836,7 @@ fn author_option(
 ) -> gpui::Stateful<gpui::Div> {
     let focused = cx.theme().colors().border_focused;
     let identity = if is_member && !author.email.is_empty() {
-        format!("{}({})", author.name, author.email).into()
+        format!("{} ({})", author.name, author.email).into()
     } else {
         author.name.clone()
     };

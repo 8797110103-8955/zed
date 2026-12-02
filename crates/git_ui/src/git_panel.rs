@@ -50,7 +50,7 @@ use git::repository::{
     UpstreamTrackingStatus, get_git_committer,
 };
 use git::stash::GitStash;
-use git::status::{DiffStat, StageStatus};
+use git::status::{DiffStat, StageStatus, StatusCode};
 use git::{
     Amend, Commit, RestoreFile, Signoff, SkipHooks, ToggleStaged, repository::RepoPath,
     status::FileStatus,
@@ -756,7 +756,7 @@ impl DiscardTarget {
     }
 
     fn keeps_staged_changes(&self) -> bool {
-        self.scope == DiscardScope::Unstaged && self.entry.status.staging().has_staged()
+        self.scope == DiscardScope::Unstaged && self.entry.staging.has_staged()
     }
 
     /// Whether discarding leaves nothing to restore, so the file is trashed.
@@ -3363,7 +3363,7 @@ impl GitPanel {
 
     fn revert_entries(
         &mut self,
-        targets: Vec<DiscardTarget>,
+        mut targets: Vec<DiscardTarget>,
         skip_prompt: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3376,6 +3376,31 @@ impl GitPanel {
             let active_repo = self.active_repository.clone()?;
             let workspace = self.workspace.clone();
             let path_style = self.project.read(cx).path_style(cx);
+            let repository = active_repo.read(cx);
+            let mut rename_sources = HashSet::default();
+            let mut source_targets = Vec::new();
+            for target in &mut targets {
+                if target.scope == DiscardScope::All
+                    && target.entry.status.is_staged_rename()
+                    && let Some(destination) = repository.status_for_path(&target.entry.repo_path)
+                    && let Some(rename) = destination.staged_rename
+                    && let Some(status) = repository.status_for_path(&rename.source)
+                    && rename_sources.insert(rename.source)
+                {
+                    target.entry.status = destination.status;
+                    source_targets.push(DiscardTarget::new(
+                        GitStatusEntry {
+                            repo_path: status.repo_path,
+                            status: status.status,
+                            staging: status.status.staging(),
+                            diff_stat: status.diff_stat,
+                        },
+                        DiscardScope::All,
+                    ));
+                }
+            }
+            targets.retain(|target| !rename_sources.contains(&target.entry.repo_path));
+            targets.extend(source_targets);
 
             let staged = targets
                 .iter()
@@ -3655,11 +3680,16 @@ impl GitPanel {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(RestoreCancel::RestoreTrackedFiles) = prompt.await {
                 this.update_in(cx, |this, window, cx| {
+                    let has_rename = entries.iter().any(|entry| entry.status.is_staged_rename());
                     let targets = entries
                         .into_iter()
                         .map(|entry| DiscardTarget::new(entry, DiscardScope::All))
                         .collect();
-                    this.perform_checkout(targets, window, cx);
+                    if has_rename {
+                        this.revert_entries(targets, true, window, cx);
+                    } else {
+                        this.perform_checkout(targets, window, cx);
+                    }
                 })
                 .ok();
             }
@@ -3964,6 +3994,8 @@ impl GitPanel {
         let Some(active_repository) = self.active_repository.clone() else {
             return;
         };
+        let unstage_rename_pair =
+            !stage && GitPanelSettings::get_global(cx).group_by != GitPanelGroupBy::Status;
         cx.spawn({
             async move |this, cx| {
                 let result = this
@@ -3971,7 +4003,15 @@ impl GitPanel {
                         let task = active_repository.update(cx, |repo, cx| {
                             let repo_paths = entries
                                 .iter()
-                                .map(|entry| entry.repo_path.clone())
+                                .flat_map(|entry| {
+                                    let source = unstage_rename_pair
+                                        .then(|| {
+                                            repo.status_for_path(&entry.repo_path)?.staged_rename
+                                        })
+                                        .flatten()
+                                        .map(|rename| rename.source);
+                                    std::iter::once(entry.repo_path.clone()).chain(source)
+                                })
                                 .unique()
                                 .collect();
                             if stage {
@@ -6600,7 +6640,40 @@ impl GitPanel {
 
         self.stash_entries = repo.cached_stash();
 
-        for status_entry in repo.cached_status() {
+        let rename_sources: HashSet<_> = if group_by_file_status {
+            HashSet::default()
+        } else {
+            repo.cached_status()
+                .filter_map(|entry| entry.staged_rename.map(|rename| rename.source))
+                .collect()
+        };
+        for mut status_entry in repo.cached_status() {
+            let rename = if group_by_file_status {
+                None
+            } else {
+                status_entry.staged_rename.take()
+            };
+            if rename_sources.contains(&status_entry.repo_path)
+                && let FileStatus::Tracked(tracked) = status_entry.status
+            {
+                if matches!(
+                    tracked.worktree_status,
+                    StatusCode::Unmodified | StatusCode::Deleted
+                ) {
+                    continue;
+                }
+                status_entry.status = if tracked.worktree_status == StatusCode::Added {
+                    FileStatus::Untracked
+                } else {
+                    FileStatus::worktree(tracked.worktree_status)
+                };
+                status_entry.diff_stat = status_entry.unstaged_diff_stat;
+            }
+            if rename.is_some()
+                && let FileStatus::Tracked(tracked) = &mut status_entry.status
+            {
+                tracked.index_status = StatusCode::Renamed;
+            }
             self.changes_count += 1;
             let is_conflict = repo.had_conflict_on_last_merge_head_change(&status_entry.repo_path);
             let is_new = status_entry.status.is_created();
@@ -6623,11 +6696,21 @@ impl GitPanel {
                 continue;
             }
 
+            let diff_stat = match &rename {
+                Some(rename) => rename.diff_stat.map(|staged| {
+                    let unstaged = status_entry.unstaged_diff_stat.unwrap_or_default();
+                    DiffStat {
+                        added: staged.added.saturating_add(unstaged.added),
+                        deleted: staged.deleted.saturating_add(unstaged.deleted),
+                    }
+                }),
+                None => status_entry.diff_stat,
+            };
             let entry = GitStatusEntry {
                 repo_path: status_entry.repo_path.clone(),
                 status: status_entry.status,
                 staging,
-                diff_stat: status_entry.diff_stat,
+                diff_stat,
             };
 
             if !is_conflict && !is_new {
@@ -6644,13 +6727,21 @@ impl GitPanel {
             } else if group_by_staging_state {
                 if staging.has_staged() {
                     staged_entries.push(GitStatusEntry {
-                        diff_stat: status_entry.staged_diff_stat,
+                        diff_stat: rename
+                            .as_ref()
+                            .map_or(status_entry.staged_diff_stat, |rename| rename.diff_stat),
                         ..entry.clone()
                     });
                 }
                 if staging.has_unstaged() && !unstaged_reverted {
                     unstaged_entries.push(GitStatusEntry {
                         diff_stat: status_entry.unstaged_diff_stat,
+                        status: match entry.status {
+                            FileStatus::Tracked(tracked) if rename.is_some() => {
+                                FileStatus::worktree(tracked.worktree_status)
+                            }
+                            status => status,
+                        },
                         ..entry
                     });
                 }
@@ -10048,6 +10139,8 @@ impl GitPanel {
         let label_color = if status_style == StatusStyle::LabelColor {
             if has_conflict {
                 Color::VersionControlConflict
+            } else if status.is_staged_rename() {
+                Color::Custom(cx.theme().colors().version_control_renamed)
             } else if is_created {
                 Color::VersionControlAdded
             } else if is_modified {
@@ -10150,9 +10243,10 @@ impl GitPanel {
                     this.child(icon)
                 }
             })
-            .when(status_style != StatusStyle::LabelColor, |el| {
-                el.child(git_status_icon(status))
-            })
+            .when(
+                status_style != StatusStyle::LabelColor || status.is_staged_rename(),
+                |el| el.child(git_status_icon(status)),
+            )
             .map(|this| {
                 if tree_view {
                     this.pl(px(depth as f32 * TREE_INDENT)).child(
@@ -10177,6 +10271,20 @@ impl GitPanel {
 
         h_flex()
             .id(id)
+            .when_some(
+                status
+                    .is_staged_rename()
+                    .then(|| repo.status_for_path(&entry.repo_path)?.staged_rename)
+                    .flatten(),
+                |row, rename| {
+                    let title = format!(
+                        "{} → {}",
+                        rename.source.display(path_style),
+                        entry.repo_path.display(path_style)
+                    );
+                    row.tooltip(move |_, cx| Tooltip::simple(title.clone(), cx))
+                },
+            )
             .h(self.list_item_height())
             .w_full()
             .pl_2p5()
@@ -12989,6 +13097,91 @@ mod tests {
             message,
             "Are you sure you want to discard changes to `__somefile__`?"
         );
+    }
+
+    #[gpui::test]
+    async fn test_staged_rename_projections_and_unstage(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ ".git": {}, "new.rs": "base\nedit\n" }),
+        )
+        .await;
+        let dot_git = Path::new(path!("/project/.git"));
+        fs.set_head_for_repo(
+            dot_git,
+            &[("old.rs", "base\n".into())],
+            "0123456789abcdef0123456789abcdef01234567",
+        );
+        fs.set_index_for_repo(dot_git, &[("new.rs", "base\n".into())]);
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let panel = workspace.update_in(cx, GitPanel::new);
+
+        let old_path = repo_path("old.rs");
+        let new_path = repo_path("new.rs");
+        for group_by in [
+            GitPanelGroupBy::Status,
+            GitPanelGroupBy::None,
+            GitPanelGroupBy::Staging,
+        ] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.git_panel.get_or_insert_default().group_by = Some(group_by);
+                    });
+                });
+            });
+            await_git_panel_entries(&panel, cx).await;
+            panel.read_with(cx, |panel, _| {
+                let projections = &panel.projected_entries_by_path;
+                let destination = &projections[&new_path];
+                let status = |projection: &ProjectedChangeEntry| {
+                    panel.entries[projection.index]
+                        .status_entry()
+                        .expect("file row")
+                        .status
+                };
+                match group_by {
+                    GitPanelGroupBy::Status => {
+                        assert_eq!(projections.len(), 2);
+                        assert!(status(&projections[&old_path][0]).is_deleted());
+                        assert!(status(&destination[0]).is_created());
+                    }
+                    GitPanelGroupBy::None => {
+                        assert_eq!(projections.len(), 1);
+                        assert_eq!(destination.len(), 1);
+                        assert!(status(&destination[0]).is_staged_rename());
+                    }
+                    GitPanelGroupBy::Staging => {
+                        assert_eq!(projections.len(), 1);
+                        assert_eq!(destination.len(), 2);
+                        assert_eq!(destination[0].section, Section::Staged);
+                        assert!(status(&destination[0]).is_staged_rename());
+                        assert_eq!(destination[1].section, Section::Unstaged);
+                        assert_eq!(status(&destination[1]), StatusCode::Modified.worktree());
+                    }
+                }
+            });
+        }
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.selected_entry = Some(panel.projected_entries_by_path[&new_path][0].index);
+            panel.unstage_selected(&git::UnstageFile, window, cx);
+        });
+        cx.run_until_parked();
+        fs.with_git_state(dot_git, false, |state| {
+            assert!(state.index_contents.contains_key(&old_path));
+            assert!(!state.index_contents.contains_key(&new_path));
+        })
+        .expect("fake repository should exist");
     }
 
     #[gpui::test]

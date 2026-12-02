@@ -23,17 +23,11 @@ pub fn register_fake_definition_server(
         language.name(),
         language::FakeLspAdapter {
             name: "fake-definition-lsp",
-            initialization_options: None,
-            additional_initialization_options: HashMap::default(),
-            additional_workspace_configuration: HashMap::default(),
-            disk_based_diagnostics_progress_token: None,
-            disk_based_diagnostics_sources: Vec::new(),
             language_server_binary: LanguageServerBinary {
                 path: PathBuf::from("fake-definition-lsp"),
                 arguments: Vec::new(),
                 env: None,
             },
-            opt_in_languages: Default::default(),
             capabilities: lsp::ServerCapabilities {
                 definition_provider: Some(lsp::OneOf::Left(true)),
                 type_definition_provider: Some(lsp::TypeDefinitionProviderCapability::Simple(true)),
@@ -42,8 +36,6 @@ pub fn register_fake_definition_server(
                 )),
                 ..Default::default()
             },
-            label_for_completion: None,
-            label_for_symbol: None,
             initializer: Some(Box::new({
                 move |server| {
                     server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
@@ -170,6 +162,7 @@ pub fn register_fake_definition_server(
                     });
                 }
             })),
+            ..Default::default()
         },
     )
 }

@@ -47,8 +47,8 @@ use git::{
     },
     stash::{GitStash, StashEntry},
     status::{
-        self, DiffStat, DiffTreeType, FileStatus, GitSummary, StatusCode, TrackedStatus, TreeDiff,
-        TreeDiffStatus, UnmergedStatus, UnmergedStatusCode,
+        self, DiffStat, DiffTreeType, FileStatus, GitSummary, StagedRename, StatusCode,
+        TrackedStatus, TreeDiff, TreeDiffStatus, UnmergedStatus, UnmergedStatusCode,
     },
 };
 use gpui::{
@@ -653,6 +653,7 @@ pub struct StatusEntry {
     pub diff_stat: Option<DiffStat>,
     pub staged_diff_stat: Option<DiffStat>,
     pub unstaged_diff_stat: Option<DiffStat>,
+    pub staged_rename: Option<StagedRename>,
 }
 
 impl StatusEntry {
@@ -680,6 +681,14 @@ impl StatusEntry {
             staged_diff_stat_deleted: self.staged_diff_stat.map(|ds| ds.deleted),
             unstaged_diff_stat_added: self.unstaged_diff_stat.map(|ds| ds.added),
             unstaged_diff_stat_deleted: self.unstaged_diff_stat.map(|ds| ds.deleted),
+            staged_rename: self
+                .staged_rename
+                .as_ref()
+                .map(|rename| proto::StagedRename {
+                    source_path: rename.source.as_unix_str().to_owned(),
+                    diff_stat_added: rename.diff_stat.map(|stat| stat.added),
+                    diff_stat_deleted: rename.diff_stat.map(|stat| stat.deleted),
+                }),
         }
     }
 }
@@ -706,12 +715,22 @@ impl TryFrom<proto::StatusEntry> for StatusEntry {
             (Some(added), Some(deleted)) => Some(DiffStat { added, deleted }),
             _ => None,
         };
+        let staged_rename = value.staged_rename.and_then(|rename| {
+            Some(StagedRename {
+                source: RepoPath::from_proto(&rename.source_path).log_err()?,
+                diff_stat: rename
+                    .diff_stat_added
+                    .zip(rename.diff_stat_deleted)
+                    .map(|(added, deleted)| DiffStat { added, deleted }),
+            })
+        });
         Ok(Self {
             repo_path,
             status,
             diff_stat,
             staged_diff_stat,
             unstaged_diff_stat,
+            staged_rename,
         })
     }
 }
@@ -10887,7 +10906,9 @@ impl Repository {
                             HashMap::from_iter(unstaged_diff_stats.entries.into_iter().cloned());
 
                         let mut changed_path_statuses = Vec::new();
-                        let prev_statuses = prev_snapshot.statuses_by_path.clone();
+                        let mut prev_statuses = prev_snapshot.statuses_by_path;
+                        let staged = prev_statuses.summary().item_summary.index;
+                        let could_have_renames = staged.added > 0 && staged.deleted > 0;
                         let current_status_paths = statuses
                             .entries
                             .iter()
@@ -10937,18 +10958,26 @@ impl Repository {
                                 diff_stat: current_diff_stat,
                                 staged_diff_stat: current_staged_diff_stat,
                                 unstaged_diff_stat: current_unstaged_diff_stat,
+                                staged_rename: None,
                             }));
                         }
-                        anyhow::Ok(changed_path_statuses)
+                        drop(cursor);
+                        let mut statuses_changed = !changed_path_statuses.is_empty();
+                        prev_statuses.edit(changed_path_statuses, ());
+                        statuses_changed |= update_staged_renames(
+                            &mut prev_statuses,
+                            backend.as_ref(),
+                            could_have_renames,
+                        )
+                        .await;
+                        anyhow::Ok(statuses_changed.then_some(prev_statuses))
                     })
                     .await?;
 
                 this.update(&mut cx, |this, cx| {
-                    if !changed_path_statuses.is_empty() {
+                    if let Some(changed_path_statuses) = changed_path_statuses {
                         cx.emit(RepositoryEvent::StatusesChanged);
-                        this.snapshot
-                            .statuses_by_path
-                            .edit(changed_path_statuses, ());
+                        this.snapshot.statuses_by_path = changed_path_statuses;
                         this.snapshot.scan_id += 1;
                     }
 
@@ -14551,7 +14580,7 @@ async fn compute_snapshot(
         .map(|(p, s)| (p, *s))
         .collect();
     let mut conflicted_paths = Vec::new();
-    let statuses_by_path = SumTree::from_iter(
+    let mut statuses_by_path = SumTree::from_iter(
         statuses.entries.iter().map(|(repo_path, status)| {
             if status.is_conflicted() {
                 conflicted_paths.push(repo_path.clone());
@@ -14562,10 +14591,12 @@ async fn compute_snapshot(
                 diff_stat: diff_stat_map.get(repo_path).copied(),
                 staged_diff_stat: staged_diff_stat_map.get(repo_path).copied(),
                 unstaged_diff_stat: unstaged_diff_stat_map.get(repo_path).copied(),
+                staged_rename: None,
             }
         }),
         (),
     );
+    update_staged_renames(&mut statuses_by_path, backend.as_ref(), false).await;
 
     let (merge_details, conflicts_changed) = cx
         .background_spawn({
@@ -14594,6 +14625,64 @@ async fn compute_snapshot(
 
         this.snapshot.clone()
     })
+}
+
+async fn update_staged_renames(
+    statuses: &mut SumTree<StatusEntry>,
+    backend: &dyn GitRepository,
+    could_have_existing_renames: bool,
+) -> bool {
+    let staged = statuses.summary().item_summary.index;
+    let mut renames = if staged.added > 0 && staged.deleted > 0 {
+        backend.staged_renames().await.log_err().unwrap_or_default()
+    } else {
+        HashMap::default()
+    };
+    if renames.is_empty() && !could_have_existing_renames {
+        return false;
+    }
+    let removed_paths: HashSet<_> = if renames.is_empty() {
+        HashSet::default()
+    } else {
+        statuses
+            .iter()
+            .filter_map(|entry| {
+                matches!(
+                    entry.status,
+                    FileStatus::Tracked(TrackedStatus {
+                        index_status: StatusCode::Deleted,
+                        ..
+                    })
+                )
+                .then_some(&entry.repo_path)
+            })
+            .collect()
+    };
+    let edits = statuses
+        .iter()
+        .filter_map(|entry| {
+            let staged_rename = renames.remove(&entry.repo_path).filter(|rename| {
+                removed_paths.contains(&rename.source)
+                    && matches!(
+                        entry.status,
+                        FileStatus::Tracked(TrackedStatus {
+                            index_status: StatusCode::Added,
+                            ..
+                        })
+                    )
+            });
+            if entry.staged_rename == staged_rename {
+                return None;
+            }
+            Some(sum_tree::Edit::Insert(StatusEntry {
+                staged_rename,
+                ..entry.clone()
+            }))
+        })
+        .collect::<Vec<_>>();
+    let changed = !edits.is_empty();
+    statuses.edit(edits, ());
+    changed
 }
 
 fn status_from_proto(

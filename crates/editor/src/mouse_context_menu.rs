@@ -305,6 +305,11 @@ pub fn deploy_context_menu(
                     ui::utils::reveal_in_file_manager_label(false),
                     Box::new(RevealInFileManager),
                 )
+                .action_disabled_when(
+                    !has_reveal_target,
+                    "Open in Default App",
+                    Box::new(zed_actions::workspace::OpenWithSystem),
+                )
                 .when(is_markdown, |builder| {
                     builder.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
                 })

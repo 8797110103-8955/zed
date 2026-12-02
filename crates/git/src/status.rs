@@ -203,6 +203,16 @@ impl FileStatus {
         matches!(self, FileStatus::Untracked)
     }
 
+    pub fn is_staged_rename(self) -> bool {
+        matches!(
+            self,
+            Self::Tracked(TrackedStatus {
+                index_status: StatusCode::Renamed,
+                ..
+            })
+        )
+    }
+
     pub fn summary(self) -> GitSummary {
         match self {
             FileStatus::Ignored => GitSummary::UNCHANGED,
@@ -578,6 +588,42 @@ pub struct GitDiffStat {
     pub entries: Arc<[(RepoPath, DiffStat)]>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedRename {
+    pub source: RepoPath,
+    pub diff_stat: Option<DiffStat>,
+}
+
+pub(crate) fn parse_staged_renames(output: &str) -> Result<HashMap<RepoPath, StagedRename>> {
+    let mut renames = HashMap::default();
+    let mut fields = output.split_terminator('\0');
+    while let Some(header) = fields.next() {
+        let mut stats = header.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some("")) = (stats.next(), stats.next(), stats.next())
+        else {
+            anyhow::bail!("Invalid staged rename numstat header");
+        };
+        let Some((source, destination)) = fields.next().zip(fields.next()) else {
+            anyhow::bail!("Missing staged rename paths");
+        };
+        let diff_stat = match (added, deleted) {
+            ("-", "-") => None,
+            (added, deleted) => Some(DiffStat {
+                added: added.parse()?,
+                deleted: deleted.parse()?,
+            }),
+        };
+        renames.insert(
+            RepoPath::new(destination)?,
+            StagedRename {
+                source: RepoPath::new(source)?,
+                diff_stat,
+            },
+        );
+    }
+    Ok(renames)
+}
+
 /// Parses the output of `git diff --numstat` where output looks like:
 ///
 /// ```text
@@ -625,7 +671,33 @@ mod tests {
         },
     };
 
-    use super::{DiffStat, parse_numstat};
+    use super::{DiffStat, StagedRename, parse_numstat, parse_staged_renames};
+
+    #[test]
+    fn test_parse_staged_renames() -> anyhow::Result<()> {
+        let renames =
+            parse_staged_renames("2\t1\t\0old file.txt\0new file.txt\0-\t-\t\0old.png\0new.png\0")?;
+        assert_eq!(renames.len(), 2);
+        assert_eq!(
+            renames.get(&RepoPath::new("new file.txt")?),
+            Some(&StagedRename {
+                source: RepoPath::new("old file.txt")?,
+                diff_stat: Some(DiffStat {
+                    added: 2,
+                    deleted: 1
+                }),
+            }),
+        );
+        assert_eq!(
+            renames.get(&RepoPath::new("new.png")?),
+            Some(&StagedRename {
+                source: RepoPath::new("old.png")?,
+                diff_stat: None,
+            }),
+        );
+        assert!(parse_staged_renames("0\t0\t\0source\0").is_err());
+        Ok(())
+    }
 
     fn lookup<'a>(entries: &'a [(RepoPath, DiffStat)], path: &str) -> Option<&'a DiffStat> {
         let path = RepoPath::new(path).unwrap();

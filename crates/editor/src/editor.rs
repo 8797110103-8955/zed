@@ -9088,6 +9088,17 @@ impl Editor {
         }
     }
 
+    fn open_with_system(
+        &mut self,
+        _: &zed_actions::workspace::OpenWithSystem,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(file) = self.target_file(cx) {
+            cx.open_with_system(&file.abs_path(cx));
+        }
+    }
+
     fn copy_path(
         &mut self,
         _: &zed_actions::workspace::CopyPath,

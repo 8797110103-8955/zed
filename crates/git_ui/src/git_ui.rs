@@ -1220,6 +1220,11 @@ impl RenderOnce for GitStatusIcon {
                 IconName::Warning,
                 cx.theme().colors().version_control_conflict,
             )
+        } else if status.is_staged_rename() {
+            (
+                IconName::SquareR,
+                cx.theme().colors().version_control_renamed,
+            )
         } else if status.is_deleted() {
             (
                 IconName::SquareMinus,

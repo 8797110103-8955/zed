@@ -524,6 +524,7 @@ fn build_statuses(
                     diff_stat: None,
                     staged_diff_stat: None,
                     unstaged_diff_stat: None,
+                    staged_rename: None,
                 },
             )
         })

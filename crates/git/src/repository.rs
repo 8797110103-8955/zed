@@ -1112,6 +1112,10 @@ pub trait GitRepository: Send + Sync {
         path_prefixes: &[RepoPath],
     ) -> BoxFuture<'static, Result<crate::status::GitDiffStat>>;
 
+    fn staged_renames(
+        &self,
+    ) -> BoxFuture<'static, Result<HashMap<RepoPath, crate::status::StagedRename>>>;
+
     /// Creates two detached commits capturing the current staged and unstaged
     /// state without moving any branch. Returns (staged_sha, unstaged_sha).
     fn create_archive_checkpoint(&self) -> BoxFuture<'_, Result<(String, String)>>;
@@ -2727,6 +2731,29 @@ impl GitRepository for RealGitRepository {
                 }
                 let output = git_binary.run(&args).await?;
                 Ok(crate::status::parse_numstat(&output))
+            })
+            .boxed()
+    }
+
+    fn staged_renames(
+        &self,
+    ) -> BoxFuture<'static, Result<HashMap<RepoPath, crate::status::StagedRename>>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let output = git?
+                    .run(&[
+                        "diff",
+                        "--cached",
+                        "--find-renames",
+                        "--diff-filter=R",
+                        "--numstat",
+                        "-z",
+                        "--no-ext-diff",
+                        "--",
+                    ])
+                    .await?;
+                crate::status::parse_staged_renames(&output)
             })
             .boxed()
     }

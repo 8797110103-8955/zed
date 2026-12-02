@@ -1809,6 +1809,10 @@ impl OutlinePanel {
                     ui::utils::reveal_in_file_manager_label(false),
                     Box::new(RevealInFileManager),
                 )
+                .action(
+                    "Open in Default App",
+                    Box::new(zed_actions::workspace::OpenWithSystem),
+                )
                 .action("Open in Terminal", Box::new(OpenInTerminal))
                 .when(is_unfoldable, |menu| {
                     menu.action("Unfold Directory", Box::new(UnfoldDirectory))
@@ -2344,6 +2348,20 @@ impl OutlinePanel {
         {
             self.project
                 .update(cx, |project, cx| project.reveal_path(&abs_path, cx));
+        }
+    }
+
+    fn open_with_system(
+        &mut self,
+        _: &zed_actions::workspace::OpenWithSystem,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self
+            .selected_entry()
+            .and_then(|entry| self.abs_path(entry, cx))
+        {
+            cx.open_with_system(&path);
         }
     }
 
@@ -5768,6 +5786,7 @@ impl Render for OutlinePanel {
             .on_action(cx.listener(Self::open_excerpts_split))
             .when(is_local, |el| {
                 el.on_action(cx.listener(Self::reveal_in_finder))
+                    .on_action(cx.listener(Self::open_with_system))
             })
             .when(is_local || is_via_ssh, |el| {
                 el.on_action(cx.listener(Self::open_in_terminal))
