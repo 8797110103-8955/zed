@@ -64,6 +64,7 @@ use ui::{
 use unicode_segmentation::UnicodeSegmentation as _;
 use util::ResultExt as _;
 use util::path_list::PathList;
+use util::paths::PathExt as _;
 use workspace::{
     CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
     MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
@@ -776,6 +777,14 @@ fn worktree_creation_base_workspaces(
             (base_workspace, is_named)
         })
         .collect()
+}
+
+fn root_paths_tooltip(root_paths: impl IntoIterator<Item = impl AsRef<Path>>) -> SharedString {
+    root_paths
+        .into_iter()
+        .map(|root_path| root_path.as_ref().compact().to_string_lossy().into_owned())
+        .join("\n")
+        .into()
 }
 
 fn worktree_picker_workspace(
@@ -2843,23 +2852,32 @@ impl Sidebar {
                         open_workspaces.iter().zip(workspace_labels.iter().cloned())
                     {
                         let is_active_workspace = &active_workspace == workspace;
+                        let tooltip = root_paths_tooltip(workspace.read(cx).root_paths(cx));
+                        let workspace_id = workspace.entity_id();
                         menu = menu.custom_entry(
                             move |_window, _cx| {
                                 h_flex()
                                     .w_full()
                                     .gap_2()
                                     .justify_between()
-                                    .child(h_flex().min_w_0().gap_1().children(
-                                        labels.iter().enumerate().map(|(label_ix, label)| {
-                                            h_flex()
-                                                .gap_1()
-                                                .when(label_ix > 0, |this| {
-                                                    this.child(Label::new("•").alpha(0.25))
-                                                })
-                                                .child(label.render())
-                                                .into_any_element()
-                                        }),
-                                    ))
+                                    .child(
+                                        h_flex()
+                                            .id(("workspace-paths", workspace_id))
+                                            .min_w_0()
+                                            .gap_1()
+                                            .children(labels.iter().enumerate().map(
+                                                |(label_ix, label)| {
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .when(label_ix > 0, |this| {
+                                                            this.child(Label::new("•").alpha(0.25))
+                                                        })
+                                                        .child(label.render())
+                                                        .into_any_element()
+                                                },
+                                            ))
+                                            .tooltip(Tooltip::text(tooltip.clone())),
+                                    )
                                     .when(is_active_workspace, |this| {
                                         this.child(
                                             Icon::new(IconName::Check)
@@ -3259,6 +3277,8 @@ impl Sidebar {
                                 let close_weak_menu = weak_menu.clone();
                                 let activate_workspace = workspace.downgrade();
                                 let close_workspace = activate_workspace.clone();
+                                let tooltip =
+                                    root_paths_tooltip(workspace.read(menu_cx).root_paths(menu_cx));
 
                                 menu = menu.custom_entry(
                                     move |_window, _cx| {
@@ -3274,21 +3294,29 @@ impl Sidebar {
                                             .w_full()
                                             .gap_2()
                                             .justify_between()
-                                            .child(h_flex().min_w_0().gap_1().children(
-                                                workspace_label.iter().enumerate().map(
-                                                    |(label_ix, label)| {
-                                                        h_flex()
-                                                            .gap_1()
-                                                            .when(label_ix > 0, |this| {
-                                                                this.child(
-                                                                    Label::new("•").alpha(0.25),
-                                                                )
-                                                            })
-                                                            .child(label.render())
-                                                            .into_any_element()
-                                                    },
-                                                ),
-                                            ))
+                                            .child(
+                                                h_flex()
+                                                    .id(("workspace-paths", workspace_index))
+                                                    .min_w_0()
+                                                    .gap_1()
+                                                    .children(
+                                                        workspace_label.iter().enumerate().map(
+                                                            |(label_ix, label)| {
+                                                                h_flex()
+                                                                    .gap_1()
+                                                                    .when(label_ix > 0, |this| {
+                                                                        this.child(
+                                                                            Label::new("•")
+                                                                                .alpha(0.25),
+                                                                        )
+                                                                    })
+                                                                    .child(label.render())
+                                                                    .into_any_element()
+                                                            },
+                                                        ),
+                                                    )
+                                                    .tooltip(Tooltip::text(tooltip.clone())),
+                                            )
                                             .when(is_active_workspace, |this| {
                                                 this.pr_1().child(
                                                     Icon::new(IconName::Check)
