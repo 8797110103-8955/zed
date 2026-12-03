@@ -980,10 +980,10 @@ fn show_ref_picker(
 fn render_remote_button(
     id: impl Into<SharedString>,
     branch: &Branch,
-    keybinding_target: Option<FocusHandle>,
+    keybinding_target: FocusHandle,
     in_progress_operation: Option<RemoteOperationKind>,
     menu: AnyElement,
-) -> Option<impl IntoElement> {
+) -> impl IntoElement {
     let id = id.into();
     // Mirrors VS Code: a branch whose upstream exists on the remote is synced
     // (pull, then push); otherwise a tracking branch is created on the remote.
@@ -991,34 +991,34 @@ fn render_remote_button(
         Some(Upstream {
             tracking: UpstreamTracking::Tracked(UpstreamTrackingStatus { ahead, behind }),
             ..
-        }) => Some(remote_button::render_sync_button(
+        }) => remote_button::render_sync_button(
             keybinding_target,
             id,
             *ahead,
             *behind,
             in_progress_operation,
             menu,
-        )),
+        ),
         Some(Upstream {
             tracking: UpstreamTracking::Gone,
             ..
         })
-        | None => Some(remote_button::render_create_remote_branch_button(
+        | None => remote_button::render_create_remote_branch_button(
             keybinding_target,
             id,
             in_progress_operation,
             menu,
-        )),
+        ),
     }
 }
 
 mod remote_button {
     use crate::git_panel::RemoteOperationKind;
-    use gpui::{Action, AnyView, ClickEvent, FocusHandle};
+    use gpui::{AnyView, ClickEvent, FocusHandle};
     use ui::{ButtonLike, CommonAnimationExt, ElevationIndex, SplitButton, Tooltip, prelude::*};
 
     pub fn render_sync_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         ahead: u32,
         behind: u32,
@@ -1037,11 +1037,11 @@ mod remote_button {
                 window.dispatch_action(Box::new(git::Sync), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Fetch, pull incoming commits if needed, then push",
-                    &git::Sync,
+                    Some(&git::Sync),
                     "git fetch → git pull (if needed) → git push",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -1049,7 +1049,7 @@ mod remote_button {
     }
 
     pub fn render_create_remote_branch_button(
-        keybinding_target: Option<FocusHandle>,
+        keybinding_target: FocusHandle,
         id: SharedString,
         in_progress_operation: Option<RemoteOperationKind>,
         menu: AnyElement,
@@ -1066,11 +1066,11 @@ mod remote_button {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
             move |_window, cx| {
-                git_action_tooltip(
+                Tooltip::with_meta_in(
                     "Create tracking branch on remote",
-                    &git::Push,
+                    Some(&git::Push),
                     "git push --set-upstream",
-                    keybinding_target.clone(),
+                    &keybinding_target,
                     cx,
                 )
             },
@@ -1082,23 +1082,6 @@ mod remote_button {
             RemoteOperationKind::Fetch => "Fetch in Progress…",
             RemoteOperationKind::Pull => "Pull in Progress…",
             RemoteOperationKind::Push => "Push in Progress…",
-        }
-    }
-
-    fn git_action_tooltip(
-        label: impl Into<SharedString>,
-        action: &dyn Action,
-        command: impl Into<SharedString>,
-        focus_handle: Option<FocusHandle>,
-        cx: &mut App,
-    ) -> AnyView {
-        let label = label.into();
-        let command = command.into();
-
-        if let Some(handle) = focus_handle {
-            Tooltip::with_meta_in(label, Some(action), command, &handle, cx)
-        } else {
-            Tooltip::with_meta(label, Some(action), command, cx)
         }
     }
 
@@ -1548,6 +1531,7 @@ mod view_commit_tests {
                 commit_context_menu::CommitContextMenuSource::GitPanel,
                 None,
                 focus_handle,
+                None,
                 Some(repository.downgrade()),
                 workspace_handle,
                 window,

@@ -620,6 +620,122 @@ fn workspace_has_terminal_metadata_except(
         .any(|terminal| except_terminal_id != Some(terminal.terminal_id))
 }
 
+fn legacy_delta_main_paths(worktree_paths: &WorktreePaths) -> Option<PathList> {
+    let legacy_main_path = |main_path: &PathBuf, folder_path: &PathBuf| {
+        let clone = worktree_paths.delta_clone(folder_path)?;
+        let legacy_main_path =
+            project::repo_identity_path(&clone.path, util::paths::PathStyle::local());
+        (legacy_main_path != main_path.as_path()).then(|| legacy_main_path.to_path_buf())
+    };
+    worktree_paths
+        .ordered_pairs()
+        .any(|(main_path, folder_path)| legacy_main_path(main_path, folder_path).is_some())
+        .then(|| {
+            PathList::new(
+                &worktree_paths
+                    .ordered_pairs()
+                    .map(|(main_path, folder_path)| {
+                        legacy_main_path(main_path, folder_path)
+                            .unwrap_or_else(|| main_path.clone())
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+}
+
+fn regroup_unused_legacy_delta_project_groups(
+    multi_workspace: &Entity<MultiWorkspace>,
+    cx: &mut App,
+) {
+    let thread_store = ThreadMetadataStore::global(cx);
+    let terminal_store = TerminalThreadMetadataStore::global(cx);
+    // Before both stores load, every legacy header looks unused and would be replaced.
+    if !thread_store.read(cx).is_loaded() || !terminal_store.read(cx).is_loaded() {
+        return;
+    }
+    let regrouped = {
+        let multi_workspace = multi_workspace.read(cx);
+        let thread_store = thread_store.read(cx);
+        let terminal_store = terminal_store.read(cx);
+        let unused_keys = multi_workspace
+            .project_group_keys()
+            .into_iter()
+            .filter(|key| {
+                key.host().is_none()
+                    && multi_workspace
+                        .workspaces_for_project_group(key, cx)
+                        .next()
+                        .is_none()
+                    && thread_store
+                        .entries_for_main_worktree_path(key.path_list(), None)
+                        .next()
+                        .is_none()
+                    && terminal_store
+                        .entries_for_main_worktree_path(key.path_list(), None)
+                        .next()
+                        .is_none()
+            })
+            .collect::<Vec<_>>();
+        if unused_keys.is_empty() {
+            return;
+        }
+        let mut group_paths_by_legacy_paths = HashMap::<PathList, Vec<PathList>>::default();
+        let saved_paths = thread_store
+            .entries()
+            .filter(|thread| thread.remote_connection.is_none() && !thread.archived)
+            .map(|thread| &thread.worktree_paths)
+            .chain(
+                terminal_store
+                    .entries()
+                    .filter(|terminal| terminal.remote_connection.is_none())
+                    .map(|terminal| &terminal.worktree_paths),
+            )
+            .filter_map(|worktree_paths| {
+                Some((
+                    legacy_delta_main_paths(worktree_paths)?,
+                    worktree_paths.main_worktree_path_list().clone(),
+                ))
+            });
+        let open_paths = multi_workspace
+            .workspaces()
+            .filter(|workspace| workspace.read(cx).project().read(cx).is_local())
+            .map(|workspace| {
+                (
+                    git_project_group_key(workspace, cx).path_list().clone(),
+                    workspace.read(cx).project_group_key(cx).path_list().clone(),
+                )
+            })
+            .filter(|(git_paths, group_paths)| git_paths != group_paths);
+        for (legacy_paths, group_paths) in saved_paths.chain(open_paths) {
+            let group_paths_for_legacy_paths =
+                group_paths_by_legacy_paths.entry(legacy_paths).or_default();
+            if !group_paths_for_legacy_paths.contains(&group_paths) {
+                group_paths_for_legacy_paths.push(group_paths);
+            }
+        }
+        unused_keys
+            .into_iter()
+            .filter_map(|key| {
+                let group_paths = group_paths_by_legacy_paths.get(key.path_list())?;
+                let mut group_keys = group_paths
+                    .iter()
+                    .map(|group_paths| ProjectGroupKey::new(None, group_paths.clone()))
+                    .collect::<Vec<_>>();
+                group_keys.sort_by(|a, b| a.path_list().paths().cmp(b.path_list().paths()));
+                Some((key, group_keys))
+            })
+            .collect::<Vec<_>>()
+    };
+    if regrouped.is_empty() {
+        return;
+    }
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        for (legacy_key, group_keys) in regrouped {
+            multi_workspace.replace_project_group(&legacy_key, group_keys, cx);
+        }
+    });
+}
+
 fn git_project_group_key(workspace: &Entity<Workspace>, cx: &App) -> ProjectGroupKey {
     let project = workspace.read(cx).project().read(cx);
     ProjectGroupKey::from_worktree_paths(
@@ -906,8 +1022,17 @@ impl Sidebar {
                     this.subscribe_to_workspace(workspace, window, cx);
                     this.schedule_update_entries(false, cx);
                 }
-                MultiWorkspaceEvent::WorkspaceRemoved(_)
-                | MultiWorkspaceEvent::ProjectGroupsChanged => {
+                MultiWorkspaceEvent::WorkspaceRemoved(workspace_id) => {
+                    if this
+                        .active_entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.workspace().entity_id() == *workspace_id)
+                    {
+                        this.active_entry = None;
+                    }
+                    this.schedule_update_entries(false, cx);
+                }
+                MultiWorkspaceEvent::ProjectGroupsChanged => {
                     this.schedule_update_entries(false, cx);
                 }
             },
@@ -1128,8 +1253,15 @@ impl Sidebar {
                 !old_paths
                     .ordered_pairs()
                     .any(|(old_main, old_folder)| old_main == *main && old_folder == *folder)
+                    || old_paths.delta_clone(folder) != new_paths.delta_clone(folder)
             })
-            .map(|(m, f)| (m.clone(), f.clone()))
+            .map(|(main, folder)| {
+                (
+                    main.clone(),
+                    folder.clone(),
+                    new_paths.delta_clone(folder).cloned(),
+                )
+            })
             .collect();
 
         let new_folder_paths = new_paths.folder_path_list();
@@ -1146,8 +1278,9 @@ impl Sidebar {
 
         let remote_connection = project.read(cx).remote_connection_options(cx).cloned();
         let apply_path_changes = |paths: &mut WorktreePaths| {
-            for (main_path, folder_path) in &added_pairs {
+            for (main_path, folder_path, clone) in &added_pairs {
                 paths.add_path(main_path, folder_path);
+                paths.set_delta_clone(folder_path, clone.clone());
             }
             for path in &removed_folder_paths {
                 paths.remove_folder_path(path);
@@ -1169,6 +1302,24 @@ impl Sidebar {
                 store_cx,
             );
         });
+    }
+
+    fn move_saved_entries_of_open_checkouts(
+        &mut self,
+        multi_workspace: &Entity<MultiWorkspace>,
+        cx: &mut Context<Self>,
+    ) {
+        let projects = multi_workspace
+            .read(cx)
+            .workspaces()
+            .map(|workspace| workspace.read(cx).project().clone())
+            .collect::<Vec<_>>();
+        for project in projects {
+            let git_worktree_paths = project.read(cx).git_worktree_paths(cx);
+            if git_worktree_paths != project.read(cx).worktree_paths(cx) {
+                self.move_entry_paths(&project, &git_worktree_paths, cx);
+            }
+        }
     }
 
     fn subscribe_to_agent_panel(
@@ -2081,6 +2232,9 @@ impl Sidebar {
         if !multi_workspace.read(cx).multi_workspace_enabled(cx) {
             return;
         }
+
+        self.move_saved_entries_of_open_checkouts(&multi_workspace, cx);
+        regroup_unused_legacy_delta_project_groups(&multi_workspace, cx);
 
         let had_notifications = self.has_notifications(cx);
         let previous_shapes: Vec<EntryShape> =
@@ -5975,17 +6129,19 @@ impl Sidebar {
                     if thread.draft == Some(DraftKind::Empty) {
                         return None;
                     }
-                    let workspace = match &thread.workspace {
-                        ThreadEntryWorkspace::Open(workspace) => workspace.upgrade(),
-                        ThreadEntryWorkspace::Closed { .. } => {
-                            current_header_key.as_ref().and_then(|key| {
-                                self.multi_workspace.upgrade().and_then(|mw| {
-                                    mw.read(cx)
-                                        .workspace_for_paths(key.path_list(), key.host(), cx)
-                                })
-                            })
+                    match &thread.workspace {
+                        ThreadEntryWorkspace::Open(workspace) => {
+                            workspace.upgrade()?;
                         }
-                    }?;
+                        ThreadEntryWorkspace::Closed { .. } => {
+                            let key = current_header_key.as_ref()?;
+                            let multi_workspace = self.multi_workspace.upgrade()?;
+                            multi_workspace
+                                .read(cx)
+                                .workspaces_for_project_group(key, cx)
+                                .next()?;
+                        }
+                    }
                     let notified = self.contents.is_thread_notified(&thread.metadata.thread_id);
                     let timestamp: SharedString =
                         format_history_entry_timestamp(Self::thread_display_time(&thread.metadata))
@@ -5996,7 +6152,7 @@ impl Sidebar {
                         icon_from_external_svg: thread.icon_from_external_svg.clone(),
                         status: thread.status,
                         metadata: thread.metadata.clone(),
-                        workspace: workspace.downgrade(),
+                        workspace: thread.workspace.clone(),
                         project_name: current_header_label.clone(),
                         worktrees: thread
                             .worktrees
@@ -6074,7 +6230,7 @@ impl Sidebar {
                 metadata,
                 workspace,
             } => {
-                let Some(workspace) = workspace.upgrade() else {
+                let Some(workspace) = workspace.open_workspace() else {
                     return;
                 };
                 if let Some(multi_workspace) = self.multi_workspace.upgrade() {
@@ -6120,7 +6276,7 @@ impl Sidebar {
         match selection {
             ThreadSwitcherSelection::Thread {
                 metadata,
-                workspace,
+                workspace: ThreadEntryWorkspace::Open(workspace),
             } => {
                 let Some(workspace) = workspace.upgrade() else {
                     self.dismiss_thread_switcher(cx);
@@ -6141,6 +6297,24 @@ impl Sidebar {
                 self.update_entries(cx);
                 self.dismiss_thread_switcher(cx);
                 Self::load_agent_thread_in_workspace(&workspace, metadata, true, window, cx);
+            }
+            ThreadSwitcherSelection::Thread {
+                metadata,
+                workspace:
+                    ThreadEntryWorkspace::Closed {
+                        folder_paths,
+                        project_group_key,
+                    },
+            } => {
+                self.record_thread_access(&metadata.thread_id);
+                self.dismiss_thread_switcher(cx);
+                self.open_workspace_and_activate_thread(
+                    metadata.clone(),
+                    folder_paths.clone(),
+                    project_group_key,
+                    window,
+                    cx,
+                );
             }
             ThreadSwitcherSelection::Terminal {
                 metadata,
@@ -7970,6 +8144,53 @@ fn render_import_onboarding_banner(
 impl WorkspaceSidebar for Sidebar {
     fn width(&self, _cx: &App) -> Pixels {
         self.width
+    }
+
+    fn retains_project_group(
+        &self,
+        old_worktree_paths: &WorktreePaths,
+        new_git_worktree_paths: &WorktreePaths,
+        cx: &App,
+    ) -> bool {
+        let thread_store = ThreadMetadataStore::global(cx).read(cx);
+        let terminal_store = TerminalThreadMetadataStore::global(cx).read(cx);
+        let git_paths = |worktree_paths: &WorktreePaths| {
+            legacy_delta_main_paths(worktree_paths)
+                .unwrap_or_else(|| worktree_paths.main_worktree_path_list().clone())
+        };
+        let old_group_paths = old_worktree_paths.main_worktree_path_list();
+        let old_folder_paths = old_worktree_paths.folder_path_list();
+        let old_git_paths = old_folder_paths
+            .ordered_paths()
+            .map(|old_folder_path| {
+                new_git_worktree_paths
+                    .ordered_pairs()
+                    .find(|(_, folder_path)| *folder_path == old_folder_path)
+                    .map(|(git_main_path, _)| git_main_path.clone())
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|git_main_paths| PathList::new(&git_main_paths))
+            .unwrap_or_else(|| git_paths(old_worktree_paths));
+        let repository_changed = old_git_paths != *new_git_worktree_paths.main_worktree_path_list();
+        let stays_in_old_group = |worktree_paths: &WorktreePaths| {
+            worktree_paths.folder_path_list() != old_folder_paths
+                && (!repository_changed || git_paths(worktree_paths) != old_git_paths)
+        };
+        thread_store
+            .entries_for_main_worktree_path(old_group_paths, None)
+            .any(|thread| {
+                stays_in_old_group(&thread.worktree_paths)
+                    && (!thread.is_draft()
+                        || agent_ui::draft_prompt_store::display_label_for_draft(
+                            None,
+                            thread.thread_id,
+                            cx,
+                        )
+                        .is_some())
+            })
+            || terminal_store
+                .entries_for_main_worktree_path(old_group_paths, None)
+                .any(|terminal| stays_in_old_group(&terminal.worktree_paths))
     }
 
     fn set_width(&mut self, width: Option<Pixels>, cx: &mut Context<Self>) {
