@@ -117,11 +117,11 @@ impl Forgejo {
         let Some(host) = self.base_url.host_str() else {
             bail!("failed to get host from forgejo base url");
         };
-        let url = self.base_url.join(&format!(
-            "api/v1/repos/{repo_owner}/{repo}/git/commits/{commit}?stat=false&verification=false&files=false"
-        ))?;
+        let url = format!(
+            "https://{host}/api/v1/repos/{repo_owner}/{repo}/git/commits/{commit}?stat=false&verification=false&files=false"
+        );
 
-        let mut request = Request::get(url.as_str())
+        let mut request = Request::get(&url)
             .header("Content-Type", "application/json")
             .follow_redirects(http_client::RedirectPolicy::FollowAll);
 

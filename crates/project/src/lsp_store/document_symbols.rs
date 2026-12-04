@@ -6,7 +6,7 @@ use anyhow::Context as _;
 use collections::{HashMap, HashSet};
 use futures::FutureExt as _;
 use futures::future::{Shared, join_all};
-use gpui::{AppContext as _, AsyncApp, Context, Entity, Task};
+use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Task};
 use itertools::Itertools;
 use language::{Buffer, BufferSnapshot, OutlineItem};
 use lsp::LanguageServerId;
@@ -53,6 +53,10 @@ impl DocumentSymbolsData {
 }
 
 impl LspStore {
+    pub fn supports_document_symbols(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
+        self.is_capable_for_proto_request(buffer, &GetDocumentSymbols, cx)
+    }
+
     pub(super) fn refresh_document_symbols(
         &mut self,
         for_server: Option<LanguageServerId>,
@@ -259,7 +263,7 @@ impl LspStore {
     ) -> Task<anyhow::Result<Option<HashMap<LanguageServerId, Vec<DocumentSymbol>>>>> {
         if let Some((client, project_id)) = self.upstream_client() {
             let request = GetDocumentSymbols;
-            if !self.is_capable_for_proto_request(buffer, &request, cx) {
+            if !self.supports_document_symbols(buffer, cx) {
                 return Task::ready(Ok(None));
             }
 

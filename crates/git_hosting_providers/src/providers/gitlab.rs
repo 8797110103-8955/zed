@@ -86,13 +86,16 @@ impl Gitlab {
         commit: &str,
         client: &Arc<dyn HttpClient>,
     ) -> Result<Option<AvatarInfo>> {
+        let Some(host) = self.base_url.host_str() else {
+            bail!("failed to get host from gitlab base url");
+        };
         let project_path = format!("{}/{}", repo_owner, repo);
         let project_path_encoded = urlencoding::encode(&project_path);
-        let url = self.base_url.join(&format!(
-            "api/v4/projects/{project_path_encoded}/repository/commits/{commit}"
-        ))?;
+        let url = format!(
+            "https://{host}/api/v4/projects/{project_path_encoded}/repository/commits/{commit}"
+        );
 
-        let request = Request::get(url.as_str())
+        let request = Request::get(&url)
             .header("Content-Type", "application/json")
             .follow_redirects(http_client::RedirectPolicy::FollowAll);
 
@@ -118,12 +121,9 @@ impl Gitlab {
             .map(|commit| commit.author_email)
             .context("failed to deserialize GitLab commit details")?;
 
-        let mut avatar_info_url = self.base_url.join("api/v4/avatar")?;
-        avatar_info_url
-            .query_pairs_mut()
-            .append_pair("email", &author_email);
+        let avatar_info_url = format!("https://{host}/api/v4/avatar?email={author_email}");
 
-        let request = Request::get(avatar_info_url.as_str())
+        let request = Request::get(&avatar_info_url)
             .header("Content-Type", "application/json")
             .follow_redirects(http_client::RedirectPolicy::FollowAll);
 

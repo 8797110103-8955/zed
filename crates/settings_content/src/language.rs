@@ -664,7 +664,7 @@ pub struct LanguageSettingsContent {
     ///
     /// Options:
     /// - "off": Use tree-sitter queries to compute document symbols.
-    /// - "on": Prefer the language server's `textDocument/documentSymbol` response, falling back to tree-sitter when no response is available (default).
+    /// - "on": Use LSP document symbols when a provider is available. Otherwise use tree-sitter (default).
     ///
     /// Default: "on"
     pub document_symbols: Option<DocumentSymbols>,

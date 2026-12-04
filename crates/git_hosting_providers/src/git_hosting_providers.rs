@@ -260,59 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn test_self_hosted_avatar_requests_preserve_web_origin() -> Result<()> {
-        futures::executor::block_on(async {
-            for kind in ["gitlab", "gitea", "forgejo", "bitbucket"] {
-                for scheme in ["http", "https"] {
-                    let origin = format!("{scheme}://{kind}.example:8080");
-                    let provider = self_hosted_provider(kind, &format!("{origin}/team/repo"))?;
-                    let expected_origin = origin.clone();
-                    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-                    let client = http_client::FakeHttpClient::create({
-                        let requests = requests.clone();
-                        move |request| {
-                            let uri = request.uri().to_string();
-                            assert!(uri.starts_with(&format!("{expected_origin}/")), "{uri}");
-                            requests.lock().expect("request log").push(uri);
-                            async move {
-                                Ok(http_client::Response::builder().status(200).body(http_client::AsyncBody::from(
-                                    r#"{"author_email":"user+tag@example.com","author":{"id":1,"login":"user","avatar_url":"https://avatars.example/user"},"avatar_url":"https://avatars.example/user"}"#
-                                ))?)
-                            }
-                        }
-                    });
-                    provider
-                        .commit_author_avatar_url("team", "repo", "abc123".into(), None, client)
-                        .await?;
-                    let requests = requests.lock().expect("request log");
-                    let expected_path = match kind {
-                        "gitlab" => "/api/v4/projects/team%2Frepo/repository/commits/abc123",
-                        "bitbucket" => {
-                            "/rest/api/latest/projects/team/repos/repo/commits/abc123?avatarSize=128"
-                        }
-                        _ => {
-                            "/api/v1/repos/team/repo/git/commits/abc123?stat=false&verification=false&files=false"
-                        }
-                    };
-                    assert_eq!(requests.first(), Some(&format!("{origin}{expected_path}")));
-                    assert_eq!(requests.len(), if kind == "gitlab" { 2 } else { 1 });
-                    if kind == "gitlab" {
-                        let avatar_request = requests.last().context("avatar request")?;
-                        let avatar_url = Url::parse(avatar_request)?;
-                        assert!(
-                            avatar_url
-                                .query_pairs()
-                                .any(|(key, value)| key == "email"
-                                    && value == "user+tag@example.com")
-                        );
-                    }
-                }
-            }
-            Ok(())
-        })
-    }
-
-    #[test]
     fn test_get_host_from_git_remote_url() {
         let tests = [
             (

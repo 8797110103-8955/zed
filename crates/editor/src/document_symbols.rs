@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use gpui::{App, Context, HighlightStyle, Task};
+use gpui::{App, Context, Entity, HighlightStyle, Task};
 use itertools::Itertools as _;
 use language::{Buffer, LanguageAwareStyling, OutlineItem, highlight_ranges_from_text};
 use multi_buffer::{
@@ -28,18 +28,17 @@ impl Editor {
             return Task::ready(Vec::new());
         };
 
-        if lsp_symbols_enabled(buffer.read(cx), cx) {
+        if self.lsp_document_symbols_available(&buffer, cx) {
             let refresh_task = self
                 .lsp_data_tasks
                 .get(&buffer_id)
                 .and_then(|tasks| tasks.get(&LspDataKind::DocumentSymbols))
                 .cloned();
-            let syntax = cx.theme().syntax().clone();
             cx.spawn(async move |editor, cx| {
                 if let Some(refresh_task) = refresh_task {
                     refresh_task.await;
                 }
-                let lsp_items = editor
+                editor
                     .read_with(cx, |editor, _| {
                         editor
                             .lsp_document_symbols
@@ -48,27 +47,7 @@ impl Editor {
                             .unwrap_or_default()
                     })
                     .ok()
-                    .unwrap_or_default();
-                if !lsp_items.is_empty() {
-                    return lsp_items;
-                }
-
-                let Some(buffer_snapshot) = editor
-                    .read_with(cx, |editor, cx| {
-                        editor
-                            .buffer
-                            .read(cx)
-                            .buffer(buffer_id)
-                            .map(|buffer| buffer.read(cx).snapshot())
-                    })
-                    .ok()
-                    .flatten()
-                else {
-                    return Vec::new();
-                };
-                cx.background_executor()
-                    .spawn(async move { buffer_snapshot.outline(Some(&syntax)).items })
-                    .await
+                    .unwrap_or_default()
             })
         } else {
             let buffer_snapshot = buffer.read(cx).snapshot();
@@ -78,7 +57,7 @@ impl Editor {
         }
     }
 
-    /// Whether the buffer at `cursor` has LSP document symbols enabled.
+    /// Whether the buffer at `cursor` can use LSP document symbols.
     pub(super) fn uses_lsp_document_symbols(
         &self,
         cursor: Anchor,
@@ -91,11 +70,20 @@ impl Editor {
         let Some(buffer) = self.buffer.read(cx).buffer(anchor.buffer_id) else {
             return false;
         };
-        lsp_symbols_enabled(buffer.read(cx), cx)
-            && self
-                .lsp_document_symbols
-                .get(&anchor.buffer_id)
-                .is_some_and(|symbols| !symbols.is_empty())
+        self.lsp_document_symbols_available(&buffer, cx)
+    }
+
+    fn lsp_document_symbols_available(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
+        // FORK: Document symbols default to on, so buffers without a provider still need tree-sitter.
+        self.lsp_data_enabled()
+            && lsp_symbols_enabled(buffer.read(cx), cx)
+            && self.project.as_ref().is_some_and(|project| {
+                project
+                    .read(cx)
+                    .lsp_store()
+                    .read(cx)
+                    .supports_document_symbols(buffer, cx)
+            })
     }
 
     /// Filters editor-local LSP document symbols to the ancestor chain
@@ -787,7 +775,10 @@ mod tests {
     async fn test_lsp_document_symbols_switch_tree_sitter_to_lsp_and_back(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
 
-        // Start with tree-sitter (default)
+        update_test_language_settings(cx, &|settings| {
+            settings.defaults.document_symbols = Some(DocumentSymbols::Off);
+        });
+
         let mut cx = EditorLspTestContext::new_rust(
             lsp::ServerCapabilities {
                 document_symbol_provider: Some(lsp::OneOf::Left(true)),
@@ -814,7 +805,7 @@ mod tests {
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
         cx.run_until_parked();
 
-        // Step 1: With tree-sitter (default), breadcrumbs use tree-sitter outline
+        // Step 1: With LSP symbols off, breadcrumbs use the tree-sitter outline.
         cx.update_editor(|editor, _window, _cx| {
             assert_eq!(
                 outline_symbol_names(editor),
@@ -1201,10 +1192,11 @@ mod tests {
         assert!(symbol_request.next().await.is_some());
         cx.run_until_parked();
         cx.update_editor(|editor, _window, _cx| {
-            // An empty LSP response falls back to tree-sitter for breadcrumbs.
+            // With LSP enabled but empty response, outline_symbols_at_cursor should be None
+            // (no symbols to show in breadcrumbs)
             assert!(
-                editor.outline_symbols_at_cursor.is_some(),
-                "Empty LSP response should fall back to tree-sitter symbols"
+                editor.outline_symbols_at_cursor.is_none(),
+                "Empty LSP response should result in no outline symbols"
             );
         });
     }
@@ -1270,6 +1262,10 @@ mod tests {
         use ui::ActiveTheme as _;
 
         init_test(cx, |_| {});
+
+        update_test_language_settings(cx, &|settings| {
+            settings.defaults.document_symbols = Some(DocumentSymbols::On);
+        });
 
         let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;
 
@@ -1438,6 +1434,10 @@ mod tests {
     #[gpui::test]
     async fn test_breadcrumbs_refresh_on_document_symbols_setting_change(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
+
+        update_test_language_settings(cx, &|settings| {
+            settings.defaults.document_symbols = Some(DocumentSymbols::Off);
+        });
 
         let mut cx = EditorLspTestContext::new_rust(
             lsp::ServerCapabilities {

@@ -539,6 +539,10 @@ mod tests {
     async fn test_lsp_folding_ranges_switch_between_treesitter_and_lsp(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
 
+        update_test_language_settings(cx, &|settings| {
+            settings.defaults.document_folding_ranges = Some(DocumentFoldingRanges::Off);
+        });
+
         let mut cx = EditorLspTestContext::new_rust(
             lsp::ServerCapabilities {
                 folding_range_provider: Some(lsp::FoldingRangeProviderCapability::Simple(true)),
@@ -553,11 +557,11 @@ mod tests {
         cx.set_state(&format!("ˇ{source}"));
         cx.run_until_parked();
 
-        // Phase 1: tree-sitter / indentation-based folding (LSP folding OFF by default).
+        // Phase 1: tree-sitter / indentation-based folding.
         cx.editor.read_with(&cx.cx.cx, |editor, cx| {
             assert!(
                 !editor.document_folding_ranges_enabled(cx),
-                "LSP folding ranges should be off by default"
+                "LSP folding ranges should start disabled"
             );
         });
 

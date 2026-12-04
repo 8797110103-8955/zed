@@ -11690,6 +11690,14 @@ search: | Field          | Meaning              «  »|"
     #[gpui::test]
     async fn test_outline_panel_lsp_document_symbols(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.document_symbols =
+                        Some(settings::DocumentSymbols::Off);
+                });
+            });
+        });
 
         let root = path!("/root");
         let fs = FakeFs::new(cx.background_executor.clone());
@@ -11816,7 +11824,7 @@ search: | Field          | Meaning              «  »|"
             .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
-        // Step 1: tree-sitter outlines by default
+        // Step 1: tree-sitter outlines with LSP symbols disabled.
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
                 display_entries(
@@ -11832,7 +11840,7 @@ outline: struct Foo  <==== selected
   outline: bar
   outline: baz"
                 ),
-                "Step 1: tree-sitter outlines should be displayed by default"
+                "Step 1: tree-sitter outlines should be displayed while LSP symbols are disabled"
             );
         });
 

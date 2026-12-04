@@ -119,16 +119,14 @@ impl Bitbucket {
         };
         let is_self_hosted = self.is_self_hosted();
         let url = if is_self_hosted {
-            self.base_url.join(&format!(
-                "rest/api/latest/projects/{repo_owner}/repos/{repo}/commits/{commit}?avatarSize=128"
-            ))?
+            format!(
+                "https://{host}/rest/api/latest/projects/{repo_owner}/repos/{repo}/commits/{commit}?avatarSize=128"
+            )
         } else {
-            Url::parse(&format!(
-                "https://api.{host}/2.0/repositories/{repo_owner}/{repo}/commit/{commit}"
-            ))?
+            format!("https://api.{host}/2.0/repositories/{repo_owner}/{repo}/commit/{commit}")
         };
 
-        let request = Request::get(url.as_str())
+        let request = Request::get(&url)
             .header("Content-Type", "application/json")
             .follow_redirects(http_client::RedirectPolicy::FollowAll);
 

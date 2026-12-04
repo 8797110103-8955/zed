@@ -1202,8 +1202,7 @@ pub enum DocumentSymbols {
     /// Use tree-sitter queries to compute document symbols for outlines and breadcrumbs.
     #[serde(alias = "tree_sitter")]
     Off,
-    /// Prefer the language server's `textDocument/documentSymbol` response for outlines and
-    /// breadcrumbs, falling back to tree-sitter when no response is available (default).
+    /// Use LSP document symbols when a provider is available. Otherwise use tree-sitter (default).
     #[serde(alias = "language_server")]
     #[default]
     On,

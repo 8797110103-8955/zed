@@ -7235,6 +7235,20 @@ async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut Test
     cx_a.update(editor::init);
     cx_b.update(editor::init);
 
+    for cx in [&mut *cx_a, &mut *cx_b] {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .project
+                        .all_languages
+                        .defaults
+                        .document_folding_ranges = Some(DocumentFoldingRanges::Off);
+                });
+            });
+        });
+    }
+
     let capabilities = lsp::ServerCapabilities {
         folding_range_provider: Some(lsp::FoldingRangeProviderCapability::Simple(true)),
         ..lsp::ServerCapabilities::default()
@@ -7323,7 +7337,7 @@ async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut Test
     assert_eq!(
         0,
         folding_request_count.load(atomic::Ordering::Acquire),
-        "LSP folding ranges are off by default, no request should have been made"
+        "LSP folding ranges are disabled, no request should have been made"
     );
     editor_a.update(cx_a, |editor, cx| {
         assert!(
@@ -7346,7 +7360,7 @@ async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut Test
     editor_b.update(cx_b, |editor, cx| {
         assert!(
             !editor.document_folding_ranges_enabled(cx),
-            "Client should not have LSP folding ranges enabled by default"
+            "Client should not have LSP folding ranges enabled before toggling the setting"
         );
     });
 
