@@ -136,29 +136,33 @@ fn files_not_created_on_launch(errors: HashMap<io::ErrorKind, Vec<&Path>>) {
     build_application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
-            if let Ok(window) = cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+            let open_window = cx.open_window(gpui::WindowOptions::default(), |_, cx| {
                 cx.new(|_| gpui::Empty)
-            }) {
-                window
-                    .update(cx, |_, window, cx| {
-                        let response = window.prompt(
-                            gpui::PromptLevel::Critical,
-                            message,
-                            Some(&error_details),
-                            &["Exit"],
-                            cx,
-                        );
+            });
+            cx.spawn(async move |cx| {
+                if let Ok(window) = open_window.await {
+                    window
+                        .update(cx, |_, window, cx| {
+                            let response = window.prompt(
+                                gpui::PromptLevel::Critical,
+                                &message,
+                                Some(&error_details),
+                                &["Exit"],
+                                cx,
+                            );
 
-                        cx.spawn_in(window, async move |_, cx| {
-                            response.await?;
-                            cx.update(|_, cx| cx.quit())
+                            cx.spawn_in(window, async move |_, cx| {
+                                response.await?;
+                                cx.update(|_, cx| cx.quit())
+                            })
+                            .detach_and_log_err(cx);
                         })
-                        .detach_and_log_err(cx);
-                    })
-                    .log_err();
-            } else {
-                fail_to_open_window(anyhow::anyhow!("{message}: {error_details}"), cx)
-            }
+                        .log_err();
+                } else {
+                    fail_to_open_window_async(anyhow::anyhow!("{message}: {error_details}"), cx)
+                }
+            })
+            .detach();
         })
 }
 
@@ -514,18 +518,14 @@ fn main() {
         paths::keymap_file().clone(),
     );
 
-    let (shell_env_loaded_tx, shell_env_loaded_rx) = oneshot::channel();
-    if !stdout_is_a_pty() {
-        app.background_executor()
-            .spawn(async {
-                #[cfg(unix)]
-                util::load_login_shell_environment().await.log_err();
-                shell_env_loaded_tx.send(()).ok();
-            })
-            .detach();
+    let shell_env_loaded = if !stdout_is_a_pty() {
+        app.background_executor().spawn(async {
+            #[cfg(unix)]
+            util::load_login_shell_environment().await.log_err();
+        })
     } else {
-        drop(shell_env_loaded_tx)
-    }
+        gpui::Task::ready(())
+    };
 
     app.on_open_urls({
         let open_listener = open_listener.clone();
@@ -612,8 +612,18 @@ fn main() {
                 .log_err();
         })
         .detach();
-        ui::observe_scrollbar_settings::<SettingsStore>(cx);
 
+        let shell_env_loaded = shell_env_loaded.shared();
+        let (shell_env_loaded_tx, shell_env_loaded_rx) = futures::channel::oneshot::channel();
+        cx.spawn({
+            let shell_env_loaded = shell_env_loaded.clone();
+            async move |_| {
+                shell_env_loaded.await;
+                if shell_env_loaded_tx.send(()).is_err() {
+                    log::debug!("Node runtime stopped waiting for the login shell");
+                }
+            }
+        }).detach();
         let node_runtime = NodeRuntime::new(
             Some(shell_env_loaded_rx),
             watch::channel(Some(NodeBinaryOptions {
@@ -625,6 +635,7 @@ fn main() {
         let node_runtime =
             PackageManagerRuntime::new(node_runtime, client.http_client(), package_manager_rx)
                 .with_installation_events(package_manager_installations);
+        cx.set_global(node_runtime::TaskPackageManager(node_runtime.clone()));
         for (mut node_errors, notification_name, install_label, install_url, open_settings) in [
             (
                 node_runtime.node_runtime().errors(),
@@ -681,9 +692,15 @@ fn main() {
             })
             .detach();
         }
+        cx.set_global(managed_resources::ShellEnvironmentLoaded(
+            shell_env_loaded,
+        ));
+        ui::observe_scrollbar_settings::<SettingsStore>(cx);
+
+        let managed_resources = AppState::create_managed_resources(fs.clone(), cx);
 
         debug_adapter_extension::init(extension_host_proxy.clone(), cx);
-        languages::init(languages.clone(), fs.clone(), node_runtime.clone(), cx);
+        languages::init(languages.clone(), fs.clone(), managed_resources.clone(), cx);
         let user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
         let workspace_store = cx.new(|cx| WorkspaceStore::new(client.clone(), cx));
         cx.spawn({
@@ -827,13 +844,13 @@ fn main() {
         let app_session = cx.new(|cx| AppSession::new(session, cx));
 
         let app_state = Arc::new(AppState {
+            managed_resources,
             languages,
             client: client.clone(),
             user_store,
             fs: fs.clone(),
             build_window_options,
             workspace_store,
-            node_runtime,
             session: app_session,
         });
         AppState::set_global(app_state.clone(), cx);
@@ -847,7 +864,7 @@ fn main() {
             extension_host_proxy.clone(),
             app_state.fs.clone(),
             app_state.client.clone(),
-            app_state.node_runtime.clone(),
+            app_state.managed_resources.clone(),
             cx,
         );
 
@@ -895,7 +912,7 @@ fn main() {
             app_state.client.http_client(),
         )
         .update(cx, |registry, cx| {
-            registry.enable_auto_updates(app_state.node_runtime.clone(), cx);
+            registry.enable_auto_updates(app_state.managed_resources.clone(), cx);
         });
         agent_ui::init(
             app_state.fs.clone(),

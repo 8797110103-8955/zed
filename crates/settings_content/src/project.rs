@@ -1089,6 +1089,17 @@ pub enum DirenvSettings {
     Disabled,
 }
 
+#[with_fallible_options]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct NodeBinarySettings {
+    /// Path to an existing Node.js executable.
+    pub path: Option<String>,
+    /// Path to npm for operations that specifically require npm.
+    pub npm_path: Option<String>,
+    /// Disable searching PATH for Node.js. An explicit path can still be used.
+    pub ignore_system_version: Option<bool>,
+}
+
 #[derive(
     Clone,
     Copy,

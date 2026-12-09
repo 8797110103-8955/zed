@@ -58,13 +58,19 @@ pub(super) async fn find_package_manager(
     candidates: &[PackageManager],
     directory: &Path,
     command_env: &HashMap<String, String>,
+    npm_path: Option<&Path>,
 ) -> Result<AvailablePackageManager> {
     let search_path = path_variable(command_env)
         .map(OsString::from)
         .or_else(|| env::var_os("PATH"));
     let mut failures = Vec::new();
     for &manager in candidates {
-        let executable = manager.name();
+        let executable = if manager == PackageManager::Npm {
+            npm_path.unwrap_or_else(|| Path::new(manager.name()))
+        } else {
+            Path::new(manager.name())
+        }
+        .to_path_buf();
         let path = smol::unblock({
             let directory = directory.to_path_buf();
             let search_path = search_path.clone();

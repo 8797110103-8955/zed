@@ -698,15 +698,6 @@ impl AgentRegistryPage {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let Some(node_runtime) = workspace
-            .read(cx)
-            .project()
-            .read(cx)
-            .node_runtime()
-            .cloned()
-        else {
-            return;
-        };
         let agent_servers = workspace
             .read(cx)
             .project()
@@ -716,8 +707,10 @@ impl AgentRegistryPage {
 
         cx.spawn_in(window, async move |_, cx| {
             let (package_name, _) = split_npm_package_spec(&package);
-            let package_info = node_runtime
-                .package_manager_package_info(package_name)
+            let package_info = agent_servers
+                .update(cx, |store, cx| {
+                    store.registry_package_info(agent_id.clone(), package_name.into(), cx)
+                })
                 .await?;
 
             workspace.update_in(cx, |workspace, window, cx| {

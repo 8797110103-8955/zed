@@ -52,6 +52,7 @@ pub struct PackageManagerRuntime {
     errors: watch::Receiver<Option<Arc<String>>>,
     project_directory: Option<Arc<Path>>,
     environment: Option<Arc<HashMap<String, String>>>,
+    npm_path: Option<PathBuf>,
     installation_events: Option<InstallationEvents>,
     installation_lock: Arc<Mutex<()>>,
     /// Counts cancelled selection prompts. Requests that queued behind a prompt
@@ -75,6 +76,53 @@ enum Purpose {
 }
 
 impl PackageManagerRuntime {
+    pub(crate) async fn run_system_npm(
+        &self,
+        npm: &Path,
+        directory: Option<&Path>,
+        subcommand: &str,
+        arguments: &[&str],
+    ) -> Result<Output> {
+        let runtime_directory = paths::data_dir().join("package_manager");
+        let scratch_directory = runtime_directory.join("npm-work");
+        let directory = directory.unwrap_or(&scratch_directory);
+        fs::create_dir_all(directory).await?;
+        let mut environment = without_corepack_downloads(
+            project_tool_environment(directory, self.base_environment()).await?,
+        );
+        let node = self.binary_path().await?;
+        let path = path_variable(&environment).map(std::ffi::OsString::from);
+        let path = env::join_paths(
+            node.parent()
+                .into_iter()
+                .map(Path::to_path_buf)
+                .chain(path.as_ref().into_iter().flat_map(env::split_paths)),
+        )?;
+        let executable = which::which_in(npm, Some(path.as_os_str()), env::current_dir()?)?;
+        set_path_variable(
+            &mut environment,
+            path.into_string()
+                .map_err(|_| anyhow::anyhow!("PATH for system npm is not valid UTF-8"))?,
+        );
+        let args = command::tool_arguments(
+            PackageManager::Npm,
+            0,
+            subcommand,
+            arguments,
+            directory,
+            &runtime_directory.join("cache"),
+            self.http.proxy(),
+        )?;
+        run_tool_command(ToolCommand {
+            package_manager: PackageManager::Npm,
+            executable,
+            args,
+            env: environment,
+            current_dir: directory.to_path_buf(),
+        })
+        .await
+    }
+
     pub fn new(
         node_runtime: NodeRuntime,
         http: Arc<dyn HttpClient>,
@@ -92,6 +140,7 @@ impl PackageManagerRuntime {
             errors,
             project_directory: None,
             environment: None,
+            npm_path: None,
             installation_events: None,
             installation_lock: Arc::default(),
             cancelled_selections: Arc::default(),
@@ -108,6 +157,11 @@ impl PackageManagerRuntime {
 
     pub fn with_installation_events(mut self, events: InstallationEvents) -> Self {
         self.installation_events = Some(events);
+        self
+    }
+
+    pub(crate) fn with_npm_path(mut self, path: Option<PathBuf>) -> Self {
+        self.npm_path = path;
         self
     }
 
@@ -168,6 +222,26 @@ impl PackageManagerRuntime {
         directory: &Path,
         environment: &mut HashMap<String, String>,
     ) -> Result<AvailablePackageManager> {
+        self.select_package_manager_with_approval(
+            purpose,
+            directory,
+            environment,
+            None::<fn(PackageManager, Option<PackageManager>) -> std::future::Ready<Result<()>>>,
+        )
+        .await
+    }
+
+    async fn select_package_manager_with_approval<Approve, Approval>(
+        &self,
+        purpose: Purpose,
+        directory: &Path,
+        environment: &mut HashMap<String, String>,
+        approve: Option<Approve>,
+    ) -> Result<AvailablePackageManager>
+    where
+        Approve: FnOnce(PackageManager, Option<PackageManager>) -> Approval,
+        Approval: Future<Output = Result<()>>,
+    {
         let target = match purpose {
             Purpose::Task(target) => target,
             Purpose::Tool => Some(self.package_manager_preference().await?)
@@ -177,17 +251,37 @@ impl PackageManagerRuntime {
             || PackageManager::INSTALLABLE.to_vec(),
             |manager| vec![manager],
         );
-        if let Ok(available) = find_package_manager(&candidates, directory, environment).await {
-            return Ok(available);
+        match find_package_manager(
+            &candidates,
+            directory,
+            environment,
+            self.npm_path.as_deref(),
+        )
+        .await
+        {
+            Ok(available) => return Ok(available),
+            Err(error) if target == Some(PackageManager::Npm) && self.npm_path.is_some() => {
+                return Err(error);
+            }
+            Err(_) => {}
         }
-        let Some(events) = &self.installation_events else {
+        let events = self.installation_events.as_ref();
+        if events.is_none() && approve.is_none() {
             if matches!(purpose, Purpose::Task(_)) {
-                return find_package_manager(&candidates, directory, environment).await;
+                return find_package_manager(
+                    &candidates,
+                    directory,
+                    environment,
+                    self.npm_path.as_deref(),
+                )
+                .await;
             }
             // Without an installation channel nothing may be installed, so any manager will do.
             let mut fallbacks = candidates;
             append_package_manager_fallbacks(&mut fallbacks);
-            let available = find_package_manager(&fallbacks, directory, environment).await?;
+            let available =
+                find_package_manager(&fallbacks, directory, environment, self.npm_path.as_deref())
+                    .await?;
             log::warn!(
                 "selected package manager {} is unavailable; using {} in {}",
                 target.unwrap_or_default().name(),
@@ -195,17 +289,29 @@ impl PackageManagerRuntime {
                 directory.display()
             );
             return Ok(available);
-        };
+        }
         let cancelled_selections = self.cancelled_selections.load(Ordering::SeqCst);
         let _guard = self.installation_lock.lock().await;
         *environment = project_tool_environment(directory, environment.clone()).await?;
         // Another request may have installed a manager while this one waited for the lock.
-        if let Ok(available) = find_package_manager(&candidates, directory, environment).await {
+        if let Ok(available) = find_package_manager(
+            &candidates,
+            directory,
+            environment,
+            self.npm_path.as_deref(),
+        )
+        .await
+        {
             return Ok(available);
         }
-        let installer = find_package_manager(&PackageManager::INSTALLABLE, directory, environment)
-            .await
-            .ok();
+        let installer = find_package_manager(
+            &PackageManager::INSTALLABLE,
+            directory,
+            environment,
+            self.npm_path.as_deref(),
+        )
+        .await
+        .ok();
         let manager = match (target, purpose) {
             (Some(manager), _) => manager,
             (None, Purpose::Tool) => PackageManager::Pnpm,
@@ -215,6 +321,7 @@ impl PackageManagerRuntime {
                 }
                 let (response, selection) = futures::channel::oneshot::channel();
                 events
+                    .context("package manager installation prompt is unavailable")?
                     .unbounded_send(PackageManagerInstallEvent::Select { response })
                     .context("package manager installation prompt is unavailable")?;
                 let selected = selection
@@ -231,13 +338,20 @@ impl PackageManagerRuntime {
         };
         // Without a target an installed manager would already have been used above.
         let installer = installer.filter(|_| target.is_some());
+        if let Some(approve) = approve {
+            approve(
+                manager,
+                installer.as_ref().map(|installer| installer.manager),
+            )
+            .await?;
+        }
         self.install_package_manager(events, manager, installer, directory, environment)
             .await
     }
 
     async fn install_package_manager(
         &self,
-        events: &InstallationEvents,
+        events: Option<&InstallationEvents>,
         manager: PackageManager,
         installer: Option<AvailablePackageManager>,
         directory: &Path,
@@ -278,23 +392,62 @@ impl PackageManagerRuntime {
             env::join_paths(paths)?.to_string_lossy().into_owned(),
         );
         *environment = project_tool_environment(directory, environment.clone()).await?;
-        let available = find_package_manager(&[manager], directory, environment)
-            .await
-            .context("installation finished but the package manager is not usable")?;
+        let available =
+            find_package_manager(&[manager], directory, environment, self.npm_path.as_deref())
+                .await
+                .context("installation finished but the package manager is not usable")?;
         let installed_directory = available
             .path
             .parent()
             .context("installed package manager has no parent directory")?
             .to_path_buf();
         install::register_directory(&installed_directory).await?;
-        events
-            .unbounded_send(PackageManagerInstallEvent::Installed {
-                manager,
-                directory: installed_directory,
-                installed_via_manager,
-            })
-            .log_err();
+        if let Some(events) = events {
+            events
+                .unbounded_send(PackageManagerInstallEvent::Installed {
+                    manager,
+                    directory: installed_directory,
+                    installed_via_manager,
+                })
+                .log_err();
+        }
         Ok(available)
+    }
+
+    pub(crate) async fn prepare_managed_tool(
+        &self,
+        directory: Option<&Path>,
+        authorize_command: managed_resources::AuthorizeResourceCommand,
+    ) -> Result<()> {
+        let tool_directory = paths::data_dir().join("package_manager/package-manager-work");
+        let directory = directory.unwrap_or(&tool_directory);
+        fs::create_dir_all(directory).await?;
+        let mut environment = without_corepack_downloads(
+            project_tool_environment(
+                self.project_directory.as_deref().unwrap_or(directory),
+                self.base_environment(),
+            )
+            .await?,
+        );
+        self.select_package_manager_with_approval(
+            Purpose::Tool,
+            directory,
+            &mut environment,
+            Some(
+                move |manager: PackageManager, installer: Option<PackageManager>| async move {
+                    authorize_command(managed_resources::ResourceCommand::InstallPackageManager(
+                        managed_resources::InstallPackageManager {
+                            manager: manager.name().into(),
+                            installer: installer.map(|manager| manager.name().into()),
+                        },
+                    ))
+                    .await?;
+                    Ok(())
+                },
+            ),
+        )
+        .await?;
+        Ok(())
     }
 }
 

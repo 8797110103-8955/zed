@@ -198,6 +198,7 @@ impl VsCodeSettings {
             debugger: None,
             diagnostics: None,
             editor: self.editor_settings_content(),
+            experimental: Default::default(),
             extension: ExtensionSettingsContent::default(),
             call_hierarchy: None,
             file_finder: None,
@@ -216,6 +217,7 @@ impl VsCodeSettings {
             language_models: None,
             line_indicator_format: None,
             log: None,
+            node: None,
             package_manager: self.read_enum("npm.packageManager", |name| {
                 match name.split('@').next()? {
                     "auto" => Some(PackageManager::Auto),

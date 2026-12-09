@@ -11,7 +11,7 @@ use gpui::{
     Global, SharedString, Task, TaskExt,
 };
 use http_client::{AsyncBody, HttpClient, StatusCode};
-use node_runtime::PackageManagerRuntime;
+use managed_resources::ManagedResourceStore;
 use serde::{Deserialize, Serialize};
 use settings::{Settings as _, SettingsStore};
 use util::ResultExt;
@@ -135,7 +135,7 @@ pub struct AgentRegistryStore {
     fetch_error: Option<SharedString>,
     pending_refresh: Option<Task<()>>,
     last_refresh: Option<Instant>,
-    node_runtime: Option<PackageManagerRuntime>,
+    managed_resources: Option<Entity<ManagedResourceStore>>,
     auto_update_agents: HashSet<String>,
     updating_agents: HashSet<AgentId>,
     auto_update_errors: HashMap<AgentId, SharedString>,
@@ -180,10 +180,10 @@ impl AgentRegistryStore {
 
     pub fn enable_auto_updates(
         &mut self,
-        node_runtime: PackageManagerRuntime,
+        managed_resources: Entity<ManagedResourceStore>,
         cx: &mut Context<Self>,
     ) {
-        self.node_runtime = Some(node_runtime);
+        self.managed_resources = Some(managed_resources);
         self.auto_update_agents = Self::auto_update_settings(cx);
         cx.observe_global::<SettingsStore>(|this, cx| {
             let enabled = Self::auto_update_settings(cx);
@@ -215,7 +215,7 @@ impl AgentRegistryStore {
     }
 
     fn auto_update(&mut self, cx: &mut Context<Self>) {
-        let Some(node_runtime) = &self.node_runtime else {
+        let Some(managed_resources) = &self.managed_resources else {
             return;
         };
         if DisableAiSettings::get_global(cx).disable_ai {
@@ -230,13 +230,13 @@ impl AgentRegistryStore {
                 continue;
             }
             let agent = agent.clone();
-            let node_runtime = node_runtime.clone();
+            let managed_resources = managed_resources.clone();
             let fs = self.fs.clone();
             let http_client = self.http_client.clone();
             cx.spawn(async move |this, cx| {
                 let result = match agent {
                     RegistryAgent::Npx(agent) => {
-                        agent.auto_update(fs.as_ref(), &node_runtime, cx).await
+                        agent.auto_update(&fs, &managed_resources, cx).await
                     }
                     RegistryAgent::Binary(agent) => {
                         agent.auto_update(fs.as_ref(), http_client, cx).await
@@ -277,7 +277,7 @@ impl AgentRegistryStore {
             fetch_error: None,
             pending_refresh: None,
             last_refresh: None,
-            node_runtime: None,
+            managed_resources: None,
             auto_update_agents: HashSet::default(),
             updating_agents: HashSet::default(),
             auto_update_errors: HashMap::default(),
@@ -392,7 +392,7 @@ impl AgentRegistryStore {
             fetch_error: None,
             pending_refresh: None,
             last_refresh: None,
-            node_runtime: None,
+            managed_resources: None,
             auto_update_agents: HashSet::default(),
             updating_agents: HashSet::default(),
             auto_update_errors: HashMap::default(),

@@ -21,12 +21,12 @@ use futures::{
     },
     future::BoxFuture,
 };
-use gpui::{App, AsyncApp, BackgroundExecutor, EntityId, Task};
+use gpui::{App, AsyncApp, BackgroundExecutor, Entity, EntityId, Task};
 use http_client::HttpClient;
 use language::LanguageName;
 use lsp::LanguageServerName;
+use managed_resources::ManagedResourceStore;
 use moka::sync::Cache;
-use node_runtime::PackageManagerRuntime;
 use release_channel::ReleaseChannel;
 use semver::Version;
 use settings::Settings;
@@ -49,7 +49,7 @@ pub struct WasmHost {
     engine: Engine,
     release_channel: ReleaseChannel,
     http_client: Arc<dyn HttpClient>,
-    node_runtime: PackageManagerRuntime,
+    managed_resources: Entity<ManagedResourceStore>,
     pub(crate) proxy: Arc<ExtensionHostProxy>,
     fs: Arc<dyn Fs>,
     pub work_dir: PathBuf,
@@ -620,7 +620,7 @@ impl WasmHost {
     pub fn new(
         fs: Arc<dyn Fs>,
         http_client: Arc<dyn HttpClient>,
-        node_runtime: PackageManagerRuntime,
+        managed_resources: Entity<ManagedResourceStore>,
         proxy: Arc<ExtensionHostProxy>,
         work_dir: PathBuf,
         cx: &mut App,
@@ -639,7 +639,7 @@ impl WasmHost {
             fs,
             work_dir,
             http_client,
-            node_runtime,
+            managed_resources,
             proxy,
             release_channel: ReleaseChannel::global(cx),
             granted_capabilities: extension_settings.granted_capabilities.clone(),
@@ -952,15 +952,17 @@ impl WasmExtension {
 }
 
 impl WasmState {
-    fn node_runtime(&self) -> impl Future<Output = PackageManagerRuntime> + Send + use<> {
-        let runtime = self.host.node_runtime.clone();
+    fn npm_project_environment(
+        &self,
+    ) -> impl Future<Output = node_runtime::NpmProjectEnvironment> + Send + use<> {
         let worktree = self.package_manager_worktree.clone();
         async move {
             match worktree {
-                Some(worktree) => runtime
-                    .for_project(PathBuf::from(worktree.root_path()))
-                    .with_environment(worktree.shell_env().await.into_iter().collect()),
-                None => runtime,
+                Some(worktree) => node_runtime::NpmProjectEnvironment {
+                    directory: Some(PathBuf::from(worktree.root_path())),
+                    variables: worktree.shell_env().await.into_iter().collect(),
+                },
+                None => node_runtime::NpmProjectEnvironment::default(),
             }
         }
     }
@@ -1061,9 +1063,8 @@ mod tests {
     use super::*;
     use extension::ExtensionHostProxy;
     use fs::FakeFs;
-    use gpui::TestAppContext;
+    use gpui::{AppContext as _, TestAppContext};
     use http_client::FakeHttpClient;
-    use node_runtime::PackageManagerRuntime;
     use serde_json::json;
     use settings::SettingsStore;
 
@@ -1100,7 +1101,11 @@ mod tests {
             WasmHost::new(
                 fs.clone(),
                 FakeHttpClient::with_200_response(),
-                PackageManagerRuntime::unavailable(),
+                cx.new(|_| {
+                    ManagedResourceStore::new(Default::default(), |_, _| {
+                        Task::ready(managed_resources::ResourcePermission::Allowed)
+                    })
+                }),
                 Arc::new(ExtensionHostProxy::default()),
                 PathBuf::from("/work"),
                 cx,

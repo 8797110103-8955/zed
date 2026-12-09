@@ -3,7 +3,8 @@ use async_trait::async_trait;
 use gpui::AsyncApp;
 use language::{LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain};
 use lsp::{LanguageServerBinary, LanguageServerName, Uri};
-use node_runtime::{PackageManagerRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
+use node_runtime::VersionStrategy;
 use project::lsp_store::language_server_settings;
 use semver::Version;
 use serde_json::json;
@@ -23,12 +24,12 @@ fn server_binary_arguments(server_path: &Path) -> Vec<OsString> {
 }
 
 pub struct CssLspAdapter {
-    node: PackageManagerRuntime,
+    node: gpui::Entity<ManagedResourceStore>,
 }
 
 impl CssLspAdapter {
     const PACKAGE_NAME: &str = "vscode-langservers-extracted";
-    pub fn new(node: PackageManagerRuntime) -> Self {
+    pub fn new(node: gpui::Entity<ManagedResourceStore>) -> Self {
         CssLspAdapter { node }
     }
 }
@@ -40,12 +41,12 @@ impl LspInstaller for CssLspAdapter {
         &self,
         delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
-        _: &mut AsyncApp,
+        cx: &mut AsyncApp,
     ) -> Result<Self::BinaryVersion> {
-        self.node
-            .for_project(delegate.worktree_root_path())
-            .with_environment(delegate.shell_env().await.into_iter().collect())
-            .package_manager_latest_version("vscode-langservers-extracted")
+        crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx.clone())
+            .with_project(delegate.as_ref())
+            .await
+            .npm_package_latest_version("vscode-langservers-extracted")
             .await
     }
 
@@ -72,15 +73,16 @@ impl LspInstaller for CssLspAdapter {
         _latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
-        let node = self.node.for_project(delegate.worktree_root_path());
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let delegate = delegate.clone();
 
         async move {
-            let node = node.with_environment(delegate.shell_env().await.into_iter().collect());
+            let node = node.with_project(delegate.as_ref()).await;
             let server_path = container_dir.join(SERVER_PATH);
 
-            node.package_manager_install_latest_packages(&container_dir, &[Self::PACKAGE_NAME])
+            node.npm_install_latest_packages(&container_dir, &[Self::PACKAGE_NAME])
                 .await?;
 
             Ok(LanguageServerBinary {
@@ -96,33 +98,34 @@ impl LspInstaller for CssLspAdapter {
         version: &Self::BinaryVersion,
         container_dir: &PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Option<LanguageServerBinary>> + use<> {
-        let node = self.node.for_project(delegate.worktree_root_path());
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<Option<LanguageServerBinary>>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let delegate = delegate.clone();
         let version = version.clone();
         let container_dir = container_dir.clone();
 
         async move {
-            let node = node.with_environment(delegate.shell_env().await.into_iter().collect());
+            let node = node.with_project(delegate.as_ref()).await;
             let server_path = container_dir.join(SERVER_PATH);
 
             let should_install_language_server = node
-                .should_install_package(
+                .should_install_npm_package(
                     Self::PACKAGE_NAME,
                     &server_path,
                     &container_dir,
                     VersionStrategy::Latest(&version),
                 )
-                .await;
+                .await?;
 
             if should_install_language_server {
-                None
+                Ok(None)
             } else {
-                Some(LanguageServerBinary {
-                    path: node.binary_path().await.ok()?,
+                Ok(Some(LanguageServerBinary {
+                    path: node.binary_path().await?,
                     env: None,
                     arguments: server_binary_arguments(&server_path),
-                })
+                }))
             }
         }
     }
@@ -130,9 +133,14 @@ impl LspInstaller for CssLspAdapter {
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
-        _: &dyn LspAdapterDelegate,
+        delegate: &dyn LspAdapterDelegate,
+        cx: AsyncApp,
     ) -> Option<LanguageServerBinary> {
-        get_cached_server_binary(container_dir, &self.node).await
+        get_cached_server_binary(
+            container_dir,
+            &crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx),
+        )
+        .await
     }
 }
 
@@ -198,7 +206,7 @@ impl LspAdapter for CssLspAdapter {
 
 async fn get_cached_server_binary(
     container_dir: PathBuf,
-    node: &PackageManagerRuntime,
+    node: &crate::npm::NpmInstaller,
 ) -> Option<LanguageServerBinary> {
     maybe!(async {
         let server_path = container_dir.join(SERVER_PATH);

@@ -83,10 +83,12 @@ mod test_mocks {
             unimplemented!("Not needed for tests")
         }
 
-        fn node_runtime(&self) -> node_runtime::PackageManagerRuntime {
-            self.node_runtime
-                .clone()
-                .expect("test requires a package manager runtime")
+        fn managed_resources(&self) -> gpui::Entity<managed_resources::ManagedResourceStore> {
+            unimplemented!("Not needed for tests")
+        }
+
+        fn task_package_manager(&self) -> Option<node_runtime::PackageManagerRuntime> {
+            self.node_runtime.clone()
         }
 
         fn toolchain_store(&self) -> Arc<dyn language::LanguageToolchainStore> {

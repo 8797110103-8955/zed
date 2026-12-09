@@ -10,7 +10,7 @@ use language::{
     LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain,
 };
 use lsp::{CodeActionKind, LanguageServerBinary, LanguageServerName, Uri};
-use node_runtime::{PackageManagerRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
 use parking_lot::Mutex;
 use project::{Fs, lsp_store::language_server_settings};
 use semver::{Version, VersionReq};
@@ -638,7 +638,7 @@ const MINIMUM_TYPESCRIPT_MAJOR_VERSION: u64 = 7;
 #[derive(Clone)]
 pub struct TypeScriptLspAdapter {
     fs: Arc<dyn Fs>,
-    node: PackageManagerRuntime,
+    node: Entity<ManagedResourceStore>,
     warned_project_directories: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
@@ -646,7 +646,7 @@ impl TypeScriptLspAdapter {
     const PACKAGE_NAME: &str = "typescript";
     const SERVER_NAME: LanguageServerName = LanguageServerName::new_static("typescript-ls");
 
-    pub fn new(node: PackageManagerRuntime, fs: Arc<dyn Fs>) -> Self {
+    pub fn new(node: Entity<ManagedResourceStore>, fs: Arc<dyn Fs>) -> Self {
         Self {
             fs,
             node,
@@ -740,12 +740,12 @@ impl LspInstaller for TypeScriptLspAdapter {
         &self,
         delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
-        _: &mut AsyncApp,
+        cx: &mut AsyncApp,
     ) -> Result<Self::BinaryVersion> {
-        self.node
-            .for_project(delegate.worktree_root_path())
-            .with_environment(delegate.shell_env().await.into_iter().collect())
-            .package_manager_latest_version_with_requirement(
+        crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx.clone())
+            .with_project(delegate.as_ref())
+            .await
+            .npm_package_latest_version_with_requirement(
                 Self::PACKAGE_NAME,
                 Some(&TYPESCRIPT_VERSION_REQ),
             )
@@ -793,25 +793,17 @@ impl LspInstaller for TypeScriptLspAdapter {
         version: &Self::BinaryVersion,
         container_dir: &PathBuf,
         _: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Option<LanguageServerBinary>> + use<> {
+        _: AsyncApp,
+    ) -> impl Future<Output = Result<Option<LanguageServerBinary>>> + use<> {
         let adapter = self.clone();
         let version = version.clone();
         let container_dir = container_dir.clone();
         async move {
-            let binary = adapter.installed_binary(&container_dir).await?;
-            if adapter
-                .node
-                .should_install_package(
-                    Self::PACKAGE_NAME,
-                    &binary.path,
-                    &container_dir,
-                    VersionStrategy::Latest(&version),
-                )
-                .await
-            {
-                return None;
+            let installed_version = adapter.installed_typescript_version(&container_dir).await;
+            if installed_version.is_none_or(|installed| installed < version) {
+                return Ok(None);
             }
-            Some(binary)
+            Ok(adapter.installed_binary(&container_dir).await)
         }
     }
 
@@ -820,15 +812,17 @@ impl LspInstaller for TypeScriptLspAdapter {
         latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let adapter = self.clone();
-        let package_manager = self.node.for_project(delegate.worktree_root_path());
+        let installer =
+            crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let delegate = delegate.clone();
         async move {
-            let package_manager =
-                package_manager.with_environment(delegate.shell_env().await.into_iter().collect());
-            package_manager
-                .package_manager_install_packages(
+            installer
+                .with_project(delegate.as_ref())
+                .await
+                .npm_install_packages(
                     &container_dir,
                     &[(Self::PACKAGE_NAME, &latest_version.to_string())],
                 )
@@ -844,6 +838,7 @@ impl LspInstaller for TypeScriptLspAdapter {
         &self,
         container_dir: PathBuf,
         _: &dyn LspAdapterDelegate,
+        _: AsyncApp,
     ) -> Option<LanguageServerBinary> {
         self.installed_binary(&container_dir).await
     }
@@ -1115,7 +1110,7 @@ mod tests {
         fs.insert_file(&native_binary, Vec::new()).await;
 
         let adapter = TypeScriptLspAdapter::new(
-            node_runtime::PackageManagerRuntime::unavailable(),
+            cx.new(|_| managed_resources::ManagedResourceStore::default()),
             fs.clone(),
         );
         let notifications = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -1223,8 +1218,11 @@ mod tests {
                     .expect("create binary directory");
                 fs.insert_file(binary_path, Vec::new()).await;
             }
-            let node = node_runtime::PackageManagerRuntime::unavailable();
-            let mut node_errors = node.node_runtime().errors();
+            let node = cx.new(|_| {
+                managed_resources::ManagedResourceStore::new(Default::default(), |_, _| {
+                    panic!("looking for a cached native server must not request Node")
+                })
+            });
             let adapter = Arc::new(TypeScriptLspAdapter::new(node, fs));
             let delegate: Arc<dyn language::LspAdapterDelegate> =
                 Arc::new(FakeTypeScriptDelegate {
@@ -1247,10 +1245,6 @@ mod tests {
                     cx.to_async(),
                 )
                 .await;
-            assert!(
-                node_errors.borrow().is_none(),
-                "lookup must not probe Node or install tools"
-            );
             if project_installed || cached {
                 let expected = if project_installed {
                     project_binary_path
@@ -1268,7 +1262,6 @@ mod tests {
                 assert!(binary.is_err());
                 assert_eq!(installer.is_some(), allow_binary_download);
                 drop(installer);
-                assert!(node_errors.borrow().is_none());
             }
         }
     }

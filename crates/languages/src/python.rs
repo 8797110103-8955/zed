@@ -19,7 +19,8 @@ use language::{LanguageName, ManifestName, ManifestProvider, ManifestQuery};
 use language::{Toolchain, ToolchainList, ToolchainLister, ToolchainMetadata};
 use lsp::{CompletionItemKind, LanguageServerBinary, Uri};
 use lsp::{LanguageServerBinaryOptions, LanguageServerName};
-use node_runtime::{PackageManagerRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
+use node_runtime::VersionStrategy;
 use pet_core::Configuration;
 use pet_core::os_environment::Environment;
 use pet_core::python_environment::{PythonEnvironment, PythonEnvironmentKind};
@@ -522,10 +523,11 @@ impl LspInstaller for TyLspAdapter {
         latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let delegate = delegate.clone();
 
-        async move {
+        cx.background_executor().spawn(async move {
             let GitHubLspBinaryVersion {
                 name,
                 url,
@@ -609,13 +611,14 @@ impl LspInstaller for TyLspAdapter {
                 env: None,
                 arguments: vec!["server".into()],
             })
-        }
+        })
     }
 
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
         _: &dyn LspAdapterDelegate,
+        _: AsyncApp,
     ) -> Option<LanguageServerBinary> {
         maybe!(async {
             let mut last = None;
@@ -648,7 +651,7 @@ impl LspInstaller for TyLspAdapter {
 }
 
 pub struct PyrightLspAdapter {
-    node: PackageManagerRuntime,
+    node: Entity<ManagedResourceStore>,
 }
 
 impl PyrightLspAdapter {
@@ -656,13 +659,13 @@ impl PyrightLspAdapter {
     const SERVER_PATH: &str = "node_modules/pyright/langserver.index.js";
     const NODE_MODULE_RELATIVE_SERVER_PATH: &str = "pyright/langserver.index.js";
 
-    pub fn new(node: PackageManagerRuntime) -> Self {
+    pub fn new(node: Entity<ManagedResourceStore>) -> Self {
         PyrightLspAdapter { node }
     }
 
     async fn get_cached_server_binary(
         container_dir: PathBuf,
-        node: &PackageManagerRuntime,
+        node: &crate::npm::NpmInstaller,
     ) -> Option<LanguageServerBinary> {
         let server_path = container_dir.join(Self::SERVER_PATH);
         if server_path.exists() {
@@ -799,12 +802,12 @@ impl LspInstaller for PyrightLspAdapter {
         &self,
         delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
-        _: &mut AsyncApp,
+        cx: &mut AsyncApp,
     ) -> Result<Self::BinaryVersion> {
-        self.node
-            .for_project(delegate.worktree_root_path())
-            .with_environment(delegate.shell_env().await.into_iter().collect())
-            .package_manager_latest_version(Self::SERVER_NAME.as_ref())
+        crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx.clone())
+            .with_project(delegate.as_ref())
+            .await
+            .npm_package_latest_version(Self::SERVER_NAME.as_ref())
             .await
     }
 
@@ -822,11 +825,11 @@ impl LspInstaller for PyrightLspAdapter {
                 arguments: vec!["--stdio".into()],
             })
         } else {
-            let node = delegate.which("node".as_ref()).await?;
             let (node_modules_path, _) = delegate
                 .package_manager_installed_version(Self::SERVER_NAME.as_ref())
                 .await
                 .log_err()??;
+            let node = delegate.which("node".as_ref()).await?;
 
             let path = node_modules_path.join(Self::NODE_MODULE_RELATIVE_SERVER_PATH);
 
@@ -844,18 +847,16 @@ impl LspInstaller for PyrightLspAdapter {
         _latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let delegate = delegate.clone();
-        let node = self.node.for_project(delegate.worktree_root_path());
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
 
         async move {
-            let node = node.with_environment(delegate.shell_env().await.into_iter().collect());
+            let node = node.with_project(delegate.as_ref()).await;
             let server_path = container_dir.join(Self::SERVER_PATH);
-            node.package_manager_install_latest_packages(
-                &container_dir,
-                &[Self::SERVER_NAME.as_ref()],
-            )
-            .await?;
+            node.npm_install_latest_packages(&container_dir, &[Self::SERVER_NAME.as_ref()])
+                .await?;
 
             let env = delegate.shell_env().await;
             Ok(LanguageServerBinary {
@@ -871,9 +872,10 @@ impl LspInstaller for PyrightLspAdapter {
         version: &Self::BinaryVersion,
         container_dir: &PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Option<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<Option<LanguageServerBinary>>> + use<> {
         let delegate = delegate.clone();
-        let node = self.node.for_project(delegate.worktree_root_path());
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let version = version.clone();
         let container_dir = container_dir.clone();
 
@@ -881,23 +883,23 @@ impl LspInstaller for PyrightLspAdapter {
             let server_path = container_dir.join(Self::SERVER_PATH);
 
             let should_install_language_server = node
-                .should_install_package(
+                .should_install_npm_package(
                     Self::SERVER_NAME.as_ref(),
                     &server_path,
                     &container_dir,
                     VersionStrategy::Latest(&version),
                 )
-                .await;
+                .await?;
 
             if should_install_language_server {
-                None
+                Ok(None)
             } else {
                 let env = delegate.shell_env().await;
-                Some(LanguageServerBinary {
-                    path: node.binary_path().await.ok()?,
+                Ok(Some(LanguageServerBinary {
+                    path: node.binary_path().await?,
                     env: Some(env),
                     arguments: vec![server_path.into(), "--stdio".into()],
-                })
+                }))
             }
         }
     }
@@ -906,8 +908,13 @@ impl LspInstaller for PyrightLspAdapter {
         &self,
         container_dir: PathBuf,
         delegate: &dyn LspAdapterDelegate,
+        cx: AsyncApp,
     ) -> Option<LanguageServerBinary> {
-        let mut binary = Self::get_cached_server_binary(container_dir, &self.node).await?;
+        let mut binary = Self::get_cached_server_binary(
+            container_dir,
+            &crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx),
+        )
+        .await?;
         binary.env = Some(delegate.shell_env().await);
         Some(binary)
     }
@@ -2015,10 +2022,11 @@ impl LspInstaller for PyLspAdapter {
         _: (),
         _: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let delegate = delegate.clone();
 
-        async move {
+        cx.background_executor().spawn(async move {
             let venv = Self::ensure_venv(delegate.as_ref()).await?;
             let pip_path = venv.join(BINARY_DIR).join("pip3");
             ensure!(
@@ -2053,13 +2061,14 @@ impl LspInstaller for PyLspAdapter {
                 env: None,
                 arguments: vec![],
             })
-        }
+        })
     }
 
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
         delegate: &dyn LspAdapterDelegate,
+        _: AsyncApp,
     ) -> Option<LanguageServerBinary> {
         let pylsp = container_dir
             .join("pylsp-venv")
@@ -2075,7 +2084,7 @@ impl LspInstaller for PyLspAdapter {
 }
 
 pub(crate) struct BasedPyrightLspAdapter {
-    node: PackageManagerRuntime,
+    node: Entity<ManagedResourceStore>,
 }
 
 impl BasedPyrightLspAdapter {
@@ -2084,13 +2093,13 @@ impl BasedPyrightLspAdapter {
     const SERVER_PATH: &str = "node_modules/basedpyright/langserver.index.js";
     const NODE_MODULE_RELATIVE_SERVER_PATH: &str = "basedpyright/langserver.index.js";
 
-    pub(crate) fn new(node: PackageManagerRuntime) -> Self {
+    pub(crate) fn new(node: Entity<ManagedResourceStore>) -> Self {
         BasedPyrightLspAdapter { node }
     }
 
     async fn get_cached_server_binary(
         container_dir: PathBuf,
-        node: &PackageManagerRuntime,
+        node: &crate::npm::NpmInstaller,
     ) -> Option<LanguageServerBinary> {
         let server_path = container_dir.join(Self::SERVER_PATH);
         if server_path.exists() {
@@ -2248,12 +2257,12 @@ impl LspInstaller for BasedPyrightLspAdapter {
         &self,
         delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
-        _: &mut AsyncApp,
+        cx: &mut AsyncApp,
     ) -> Result<Self::BinaryVersion> {
-        self.node
-            .for_project(delegate.worktree_root_path())
-            .with_environment(delegate.shell_env().await.into_iter().collect())
-            .package_manager_latest_version(Self::SERVER_NAME.as_ref())
+        crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx.clone())
+            .with_project(delegate.as_ref())
+            .await
+            .npm_package_latest_version(Self::SERVER_NAME.as_ref())
             .await
     }
 
@@ -2271,12 +2280,11 @@ impl LspInstaller for BasedPyrightLspAdapter {
                 arguments: vec!["--stdio".into()],
             })
         } else {
-            // TODO shouldn't this be self.node.binary_path()?
-            let node = delegate.which("node".as_ref()).await?;
             let (node_modules_path, _) = delegate
                 .package_manager_installed_version(Self::SERVER_NAME.as_ref())
                 .await
                 .log_err()??;
+            let node = delegate.which("node".as_ref()).await?;
 
             let path = node_modules_path.join(Self::NODE_MODULE_RELATIVE_SERVER_PATH);
 
@@ -2294,18 +2302,16 @@ impl LspInstaller for BasedPyrightLspAdapter {
         _latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let delegate = delegate.clone();
-        let node = self.node.for_project(delegate.worktree_root_path());
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
 
         async move {
-            let node = node.with_environment(delegate.shell_env().await.into_iter().collect());
+            let node = node.with_project(delegate.as_ref()).await;
             let server_path = container_dir.join(Self::SERVER_PATH);
-            node.package_manager_install_latest_packages(
-                &container_dir,
-                &[Self::SERVER_NAME.as_ref()],
-            )
-            .await?;
+            node.npm_install_latest_packages(&container_dir, &[Self::SERVER_NAME.as_ref()])
+                .await?;
 
             let env = delegate.shell_env().await;
             Ok(LanguageServerBinary {
@@ -2321,9 +2327,10 @@ impl LspInstaller for BasedPyrightLspAdapter {
         version: &Self::BinaryVersion,
         container_dir: &PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Option<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<Option<LanguageServerBinary>>> + use<> {
         let delegate = delegate.clone();
-        let node = self.node.for_project(delegate.worktree_root_path());
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let version = version.clone();
         let container_dir = container_dir.clone();
 
@@ -2331,23 +2338,23 @@ impl LspInstaller for BasedPyrightLspAdapter {
             let server_path = container_dir.join(Self::SERVER_PATH);
 
             let should_install_language_server = node
-                .should_install_package(
+                .should_install_npm_package(
                     Self::SERVER_NAME.as_ref(),
                     &server_path,
                     &container_dir,
                     VersionStrategy::Latest(&version),
                 )
-                .await;
+                .await?;
 
             if should_install_language_server {
-                None
+                Ok(None)
             } else {
                 let env = delegate.shell_env().await;
-                Some(LanguageServerBinary {
-                    path: node.binary_path().await.ok()?,
+                Ok(Some(LanguageServerBinary {
+                    path: node.binary_path().await?,
                     env: Some(env),
                     arguments: vec![server_path.into(), "--stdio".into()],
-                })
+                }))
             }
         }
     }
@@ -2356,8 +2363,13 @@ impl LspInstaller for BasedPyrightLspAdapter {
         &self,
         container_dir: PathBuf,
         delegate: &dyn LspAdapterDelegate,
+        cx: AsyncApp,
     ) -> Option<LanguageServerBinary> {
-        let mut binary = Self::get_cached_server_binary(container_dir, &self.node).await?;
+        let mut binary = Self::get_cached_server_binary(
+            container_dir,
+            &crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx),
+        )
+        .await?;
         binary.env = Some(delegate.shell_env().await);
         Some(binary)
     }
@@ -2651,10 +2663,11 @@ impl LspInstaller for RuffLspAdapter {
         latest_version: GitHubLspBinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let delegate = delegate.clone();
 
-        async move {
+        cx.background_executor().spawn(async move {
             let GitHubLspBinaryVersion {
                 name,
                 url,
@@ -2735,13 +2748,14 @@ impl LspInstaller for RuffLspAdapter {
                 env: None,
                 arguments: vec!["server".into()],
             })
-        }
+        })
     }
 
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
         _: &dyn LspAdapterDelegate,
+        _: AsyncApp,
     ) -> Option<LanguageServerBinary> {
         maybe!(async {
             let mut last = None;
@@ -2966,10 +2980,11 @@ impl LspInstaller for PyreflyLspAdapter {
         latest_version: GitHubLspBinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let delegate = delegate.clone();
 
-        async move {
+        cx.background_executor().spawn(async move {
             let GitHubLspBinaryVersion {
                 name,
                 url,
@@ -3053,13 +3068,14 @@ impl LspInstaller for PyreflyLspAdapter {
                 env: None,
                 arguments: vec!["lsp".into()],
             })
-        }
+        })
     }
 
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
         _: &dyn LspAdapterDelegate,
+        _: AsyncApp,
     ) -> Option<LanguageServerBinary> {
         maybe!(async {
             let mut last = None;

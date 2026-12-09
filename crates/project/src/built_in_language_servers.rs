@@ -19,7 +19,7 @@ use language::{
     language_server_uninstalled_marker,
 };
 use lsp::{LanguageServerBinary, LanguageServerSelector};
-use node_runtime::PackageManagerRuntime;
+use managed_resources::{ManagedResourceCommand, ManagedResourceStore};
 use semver::{Version, VersionReq};
 use settings::WorktreeId;
 use util::{ResultExt as _, rel_path::RelPath};
@@ -58,7 +58,7 @@ enum BuiltInServerOperation {
 
 pub struct BuiltInLanguageServers {
     registry: Arc<LanguageRegistry>,
-    node: Option<PackageManagerRuntime>,
+    node: Option<Entity<ManagedResourceStore>>,
     delegate: Arc<dyn LspAdapterDelegate>,
     fs: Arc<dyn Fs>,
     servers: BTreeMap<LanguageServerName, BuiltInServerState>,
@@ -74,15 +74,15 @@ impl BuiltInLanguageServers {
             .map(|global| global.0.clone())
         {
             entity.update(cx, |store, cx| {
-                if store.node.is_none() && project.node_runtime().is_some() {
-                    store.node = project.node_runtime().cloned();
+                if store.node.is_none() && project.managed_resources().is_some() {
+                    store.node = project.managed_resources().cloned();
                 }
                 store.refresh(cx);
             });
             return entity;
         }
         let registry = project.languages().clone();
-        let node = project.node_runtime().cloned();
+        let node = project.managed_resources().cloned();
         let fs = project.fs().clone();
         let http_client = project.client().http_client();
         let entity = cx.new(|cx| {
@@ -130,10 +130,14 @@ impl BuiltInLanguageServers {
             else {
                 bail!("this language server is not installed from a package registry");
             };
-            let metadata = node
-                .context("package manager is unavailable in this workspace")?
-                .package_manager_package_info(package)
-                .await?;
+            let metadata = execute_package_command(
+                node.as_ref()
+                    .context("package manager is unavailable in this workspace")?,
+                &name,
+                node_runtime::NpmPackageInfo(package.into()),
+                cx,
+            )
+            .await?;
             let mut versions = metadata.versions.clone();
             if let Some(requirement) = version_requirement {
                 let requirement = VersionReq::parse(requirement)?;
@@ -180,19 +184,25 @@ impl BuiltInLanguageServers {
                         && !language_server_uninstalled_marker(&directory).is_file()
                         && adapter
                             .adapter
-                            .managed_cached_binary(directory.to_path_buf(), delegate.as_ref())
+                            .managed_cached_binary(
+                                directory.to_path_buf(),
+                                delegate.as_ref(),
+                                cx.clone(),
+                            )
                             .await
                             .is_some();
-                    let version = if let Some(node) = &node
-                        && let Some(source) = adapter.adapter.server_source()
+                    let version = if let Some(source) = adapter.adapter.server_source()
                         && let LanguageServerSourceKind::PackageManager { package, .. } =
                             source.kind
                     {
-                        node.package_manager_installed_version(&directory, package)
-                            .await
-                            .log_err()
-                            .flatten()
-                            .map(|version| version.to_string())
+                        node_runtime::read_package_installed_version(
+                            directory.join("node_modules"),
+                            package,
+                        )
+                        .await
+                        .log_err()
+                        .flatten()
+                        .map(|version| version.to_string())
                     } else {
                         None
                     };
@@ -219,7 +229,16 @@ impl BuiltInLanguageServers {
                         }
                     }
                     for (package, adapters) in packages {
-                        let metadata = node.package_manager_package_info(package).await;
+                        let Some(adapter) = adapters.first() else {
+                            continue;
+                        };
+                        let metadata = execute_package_command(
+                            &node,
+                            &adapter.name,
+                            node_runtime::NpmPackageInfo(package.into()),
+                            cx,
+                        )
+                        .await;
                         this.update(cx, |this, cx| {
                             for adapter in adapters {
                                 let Some(state) = this.servers.get_mut(&adapter.name) else {
@@ -341,12 +360,20 @@ impl BuiltInLanguageServers {
                             ensure!(VersionReq::parse(requirement)?.matches(version), "this version is incompatible with the language server adapter");
                         }
                         let node = node.as_ref().context("package manager is unavailable in this workspace")?;
-                        node.package_manager_install_exact_version(&directory, package, version).await?;
-                        adapter.adapter.managed_cached_binary(directory.to_path_buf(), delegate.as_ref()).await.context("the selected package does not contain a supported language server executable")?
+                        execute_package_command(
+                            node,
+                            &name,
+                            node_runtime::InstallNpmPackages {
+                                directory: directory.to_path_buf(),
+                                packages: vec![(package.into(), version.to_string())],
+                            },
+                            cx,
+                        ).await?;
+                        adapter.adapter.managed_cached_binary(directory.to_path_buf(), delegate.as_ref(), cx.clone()).await.context("the selected package does not contain a supported language server executable")?
                     } else {
                         adapter.adapter.try_fetch_server_binary(&delegate, directory.to_path_buf(), false, cx).await?
                     };
-                    ensure!(adapter.adapter.managed_cached_binary(directory.to_path_buf(), delegate.as_ref()).await.is_some(), "installation did not produce a supported language server executable");
+                    ensure!(adapter.adapter.managed_cached_binary(directory.to_path_buf(), delegate.as_ref(), cx.clone()).await.is_some(), "installation did not produce a supported language server executable");
                     if let Some(version) = version {
                         fs.atomic_write(pinned, version.to_string()).await?;
                     } else {
@@ -355,7 +382,7 @@ impl BuiltInLanguageServers {
                     fs.remove_file(&uninstalled, RemoveOptions { ignore_if_not_exists: true, ..Default::default() }).await?;
                     *binary_cache = Some((false, binary));
                     if let LanguageServerSourceKind::PackageManager { package, .. } = source.kind {
-                        node.as_ref().context("package manager is unavailable")?.package_manager_installed_version(&directory, package).await?.map(|version| version.to_string())
+                        node_runtime::read_package_installed_version(directory.join("node_modules"), package).await?.map(|version| version.to_string())
                     } else { None }
                 } else {
                     fs.remove_dir(&directory, RemoveOptions { recursive: true, ignore_if_not_exists: true }).await?;
@@ -392,6 +419,28 @@ impl BuiltInLanguageServers {
             anyhow::Ok(())
         }).detach_and_log_err(cx);
     }
+}
+
+async fn execute_package_command<T: 'static>(
+    node: &Entity<ManagedResourceStore>,
+    server: &LanguageServerName,
+    command: impl ManagedResourceCommand<node_runtime::Npm, Output = Result<T>>,
+    cx: &mut gpui::AsyncApp,
+) -> Result<T> {
+    ManagedResourceStore::execute::<node_runtime::Npm, _>(
+        node,
+        "node".into(),
+        command,
+        managed_resources::ResourceExecutionBill {
+            root: managed_resources::ExecutionBillRoot::LanguageServer {
+                name: server.0.clone(),
+            },
+            reasoning: vec!["Manage the built-in language server".into()],
+            source: None,
+        },
+        cx,
+    )
+    .await?
 }
 
 fn valid_homepage(homepage: &str) -> bool {
@@ -521,7 +570,8 @@ mod tests {
             _: (),
             _: PathBuf,
             _: &Arc<dyn LspAdapterDelegate>,
-        ) -> impl Future<Output = Result<LanguageServerBinary>> + Send + use<> {
+            _: AsyncApp,
+        ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
             async { bail!("unexpected server download") }
         }
 
@@ -529,6 +579,7 @@ mod tests {
             &self,
             container: PathBuf,
             _: &dyn LspAdapterDelegate,
+            _: AsyncApp,
         ) -> Option<LanguageServerBinary> {
             let path = container.join("installed-server");
             smol::fs::metadata(&path).await.ok()?;

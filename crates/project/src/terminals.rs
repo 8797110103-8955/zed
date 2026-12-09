@@ -95,7 +95,9 @@ impl Project {
 
         let package_manager =
             crate::project_settings::ProjectSettings::get(settings_location, cx).package_manager;
-        let package_manager_runtime = self.node_runtime().cloned();
+        let package_manager_runtime = cx
+            .try_global::<node_runtime::TaskPackageManager>()
+            .map(|manager| manager.0.clone());
 
         let local_path = if is_via_remote { None } else { path.clone() };
         let remote_client = self.remote_client.clone();
@@ -936,7 +938,7 @@ mod tests {
             Project::remote(
                 remote_client,
                 client,
-                node_runtime::PackageManagerRuntime::unavailable(),
+                cx.new(|_| managed_resources::ManagedResourceStore::default()),
                 user_store,
                 Arc::new(language::LanguageRegistry::test(
                     cx.background_executor().clone(),

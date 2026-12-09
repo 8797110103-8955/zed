@@ -11,7 +11,8 @@ use language::{
     LspAdapterDelegate, LspInstaller, Toolchain,
 };
 use lsp::{LanguageServerBinary, LanguageServerName, Uri};
-use node_runtime::{PackageManagerRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
+use node_runtime::VersionStrategy;
 use project::lsp_store::language_server_settings;
 use semver::Version;
 use serde_json::{Value, json};
@@ -148,13 +149,13 @@ fn server_binary_arguments(server_path: &Path) -> Vec<OsString> {
 
 pub struct JsonLspAdapter {
     languages: Arc<LanguageRegistry>,
-    node: PackageManagerRuntime,
+    node: Entity<ManagedResourceStore>,
 }
 
 impl JsonLspAdapter {
     const PACKAGE_NAME: &str = "vscode-langservers-extracted";
 
-    pub fn new(languages: Arc<LanguageRegistry>, node: PackageManagerRuntime) -> Self {
+    pub fn new(languages: Arc<LanguageRegistry>, node: Entity<ManagedResourceStore>) -> Self {
         Self { languages, node }
     }
 }
@@ -166,12 +167,12 @@ impl LspInstaller for JsonLspAdapter {
         &self,
         delegate: &Arc<dyn LspAdapterDelegate>,
         _: bool,
-        _: &mut AsyncApp,
+        cx: &mut AsyncApp,
     ) -> Result<Self::BinaryVersion> {
-        self.node
-            .for_project(delegate.worktree_root_path())
-            .with_environment(delegate.shell_env().await.into_iter().collect())
-            .package_manager_latest_version(Self::PACKAGE_NAME)
+        crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx.clone())
+            .with_project(delegate.as_ref())
+            .await
+            .npm_package_latest_version(Self::PACKAGE_NAME)
             .await
     }
 
@@ -198,33 +199,34 @@ impl LspInstaller for JsonLspAdapter {
         version: &Self::BinaryVersion,
         container_dir: &PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Option<LanguageServerBinary>> + use<> {
-        let node = self.node.for_project(delegate.worktree_root_path());
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<Option<LanguageServerBinary>>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let delegate = delegate.clone();
         let version = version.clone();
         let container_dir = container_dir.clone();
 
         async move {
-            let node = node.with_environment(delegate.shell_env().await.into_iter().collect());
+            let node = node.with_project(delegate.as_ref()).await;
             let server_path = container_dir.join(SERVER_PATH);
 
             let should_install_language_server = node
-                .should_install_package(
+                .should_install_npm_package(
                     Self::PACKAGE_NAME,
                     &server_path,
                     &container_dir,
                     VersionStrategy::Latest(&version),
                 )
-                .await;
+                .await?;
 
             if should_install_language_server {
-                None
+                Ok(None)
             } else {
-                Some(LanguageServerBinary {
-                    path: node.binary_path().await.ok()?,
+                Ok(Some(LanguageServerBinary {
+                    path: node.binary_path().await?,
                     env: None,
                     arguments: server_binary_arguments(&server_path),
-                })
+                }))
             }
         }
     }
@@ -234,15 +236,16 @@ impl LspInstaller for JsonLspAdapter {
         _latest_version: Self::BinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
-        let node = self.node.for_project(delegate.worktree_root_path());
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
+        let node = crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx);
         let delegate = delegate.clone();
 
         async move {
-            let node = node.with_environment(delegate.shell_env().await.into_iter().collect());
+            let node = node.with_project(delegate.as_ref()).await;
             let server_path = container_dir.join(SERVER_PATH);
 
-            node.package_manager_install_latest_packages(&container_dir, &[Self::PACKAGE_NAME])
+            node.npm_install_latest_packages(&container_dir, &[Self::PACKAGE_NAME])
                 .await?;
 
             Ok(LanguageServerBinary {
@@ -256,9 +259,14 @@ impl LspInstaller for JsonLspAdapter {
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
-        _: &dyn LspAdapterDelegate,
+        delegate: &dyn LspAdapterDelegate,
+        cx: AsyncApp,
     ) -> Option<LanguageServerBinary> {
-        get_cached_server_binary(container_dir, &self.node).await
+        get_cached_server_binary(
+            container_dir,
+            &crate::npm::NpmInstaller::new(&self.node, self, delegate.status_source_id(), cx),
+        )
+        .await
     }
 }
 
@@ -435,7 +443,7 @@ fn json_schema_proxy_settings(proxy: Option<String>) -> Option<Value> {
 
 async fn get_cached_server_binary(
     container_dir: PathBuf,
-    node: &PackageManagerRuntime,
+    node: &crate::npm::NpmInstaller,
 ) -> Option<LanguageServerBinary> {
     maybe!(async {
         let server_path = container_dir.join(SERVER_PATH);
@@ -616,10 +624,11 @@ impl LspInstaller for NodeVersionAdapter {
         latest_version: GitHubLspBinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let delegate = delegate.clone();
 
-        async move {
+        cx.background_executor().spawn(async move {
             let version = &latest_version;
             let destination_path = container_dir.join(format!(
                 "{}-{}{}",
@@ -659,13 +668,14 @@ impl LspInstaller for NodeVersionAdapter {
                 env: None,
                 arguments: Default::default(),
             })
-        }
+        })
     }
 
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
         _delegate: &dyn LspAdapterDelegate,
+        _: AsyncApp,
     ) -> Option<LanguageServerBinary> {
         get_cached_version_server_binary(container_dir).await
     }

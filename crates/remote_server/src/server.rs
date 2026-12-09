@@ -14,9 +14,7 @@ use collections::HashMap;
 use extension::ExtensionHostProxy;
 use fs::{Fs, RealFs};
 use futures::{
-    AsyncRead, AsyncWrite, AsyncWriteExt, FutureExt, SinkExt,
-    channel::{mpsc, oneshot},
-    select, select_biased,
+    AsyncRead, AsyncWrite, AsyncWriteExt, FutureExt, SinkExt, channel::mpsc, select, select_biased,
 };
 use git::GitHostingProviderRegistry;
 use gpui::{App, AppContext as _, Context, Entity, UpdateGlobal as _};
@@ -749,18 +747,13 @@ pub fn execute_run(
         .unwrap();
 
     #[cfg(unix)]
-    let shell_env_loaded_rx = {
-        let (shell_env_loaded_tx, shell_env_loaded_rx) = oneshot::channel();
-        app.background_executor()
-            .spawn(async {
-                util::load_login_shell_environment().await.log_err();
-                shell_env_loaded_tx.send(()).ok();
-            })
-            .detach();
-        Some(shell_env_loaded_rx)
+    let shell_env_loaded = {
+        app.background_executor().spawn(async {
+            util::load_login_shell_environment().await.log_err();
+        })
     };
     #[cfg(windows)]
-    let shell_env_loaded_rx: Option<oneshot::Receiver<()>> = None;
+    let shell_env_loaded = gpui::Task::ready(());
 
     let git_hosting_provider_registry = Arc::new(GitHostingProviderRegistry::new());
     let run = move |cx: &mut App| {
@@ -826,9 +819,21 @@ pub fn execute_run(
                 )
             };
 
+            let shell_env_loaded = shell_env_loaded.shared();
+            let (shell_env_loaded_tx, shell_env_loaded_rx) = futures::channel::oneshot::channel();
+            cx.spawn({
+                let shell_env_loaded = shell_env_loaded.clone();
+                async move |_, _| {
+                    shell_env_loaded.await;
+                    if shell_env_loaded_tx.send(()).is_err() {
+                        log::debug!("Node runtime stopped waiting for the login shell");
+                    }
+                }
+            })
+            .detach();
             let node_runtime = PackageManagerRuntime::new(
                 NodeRuntime::new(
-                    shell_env_loaded_rx,
+                    Some(shell_env_loaded_rx),
                     watch::channel(Some(NodeBinaryOptions {
                         allow_path_lookup: true,
                     }))
@@ -837,6 +842,7 @@ pub fn execute_run(
                 http_client.clone(),
                 package_manager_rx,
             );
+            cx.set_global(node_runtime::TaskPackageManager(node_runtime.clone()));
             let mut package_manager_errors = node_runtime.errors();
             cx.spawn({
                 let session = session.clone();
@@ -863,6 +869,9 @@ pub fn execute_run(
                 }
             })
             .detach();
+            let managed_resources = HeadlessProject::create_managed_resources(session.clone(), cx);
+            cx.set_http_client(http_client.clone());
+            cx.set_global(managed_resources::ShellEnvironmentLoaded(shell_env_loaded));
 
             let mut languages = LanguageRegistry::new(cx.background_executor().clone());
             languages.set_language_server_download_dir(paths::languages_dir().clone());
@@ -873,7 +882,7 @@ pub fn execute_run(
                     session: session.clone(),
                     fs,
                     http_client,
-                    node_runtime,
+                    managed_resources,
                     languages,
                     extension_host_proxy,
                     startup_time,

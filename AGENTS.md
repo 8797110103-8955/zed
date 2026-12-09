@@ -138,10 +138,10 @@ Other entities can then register a callback to handle these events by doing `cx.
 
 # Build guidelines
 
-- Use `./script/clippy` instead of `cargo clippy`
-- Run the `target/build.*` script (for example `target/build.ps1`) instead of the default build command when both of the following hold; otherwise build as usual:
-  - The script exists.
-  - The changes are controlled (for example, additional testing is unnecessary, relevant tests have passed, or changes only affect the GUI), regardless of change size.
+- Pass `--release` explicitly for direct Cargo builds, checks, and tests unless the task requires another profile.
+- Keep the Release profile and shared custom Cargo flags in sync across `.zed/settings.json`, the build and test scripts, and direct Cargo commands.
+- Use `target/build.ps1` for builds when available.
+- Use `target/test.ps1` for tests when available.
 
 # Pull request hygiene
 

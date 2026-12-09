@@ -38,7 +38,7 @@ language_models.workspace = true
 languages = { workspace = true, features = ["load-grammars"] }
 libc.workspace = true
 log.workspace = true
-node_runtime.workspace = true
+managed_resources.workspace = true
 open_ai.workspace = true
 
 paths.workspace = true
@@ -55,7 +55,6 @@ strum.workspace = true
 sqlez_macros.workspace = true
 terminal_view.workspace = true
 util.workspace = true
-watch.workspace = true
 edit_prediction = { workspace = true, features = ["cli-support"] }
 edit_prediction_context.workspace = true
 edit_prediction_metrics.workspace = true

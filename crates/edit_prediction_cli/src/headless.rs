@@ -7,14 +7,11 @@ use gpui::{App, AppContext, Entity};
 use gpui_tokio::Tokio;
 use language::LanguageRegistry;
 use language_extension::LspAccess;
-use node_runtime::PackageManagerRuntime;
-use node_runtime::{NodeBinaryOptions, NodeRuntime};
-use project::project_settings::ProjectSettings;
+use managed_resources::ManagedResourceStore;
 use release_channel::{AppCommitSha, AppVersion};
 use reqwest_client::ReqwestClient;
 use settings::{Settings, SettingsStore};
 use std::sync::Arc;
-use util::ResultExt as _;
 
 /// Headless subset of `workspace::AppState`.
 pub struct EpAppState {
@@ -22,7 +19,7 @@ pub struct EpAppState {
     pub client: Arc<Client>,
     pub user_store: Entity<UserStore>,
     pub fs: Arc<dyn fs::Fs>,
-    pub node_runtime: PackageManagerRuntime,
+    pub managed_resources: Entity<ManagedResourceStore>,
 }
 
 pub fn init(cx: &mut App) -> EpAppState {
@@ -77,22 +74,18 @@ pub fn init(cx: &mut App) -> EpAppState {
 
     extension::init(cx);
 
-    let (mut package_manager_tx, package_manager_rx) = watch::channel(None);
-    cx.observe_global::<SettingsStore>(move |cx| {
-        package_manager_tx
-            .send(Some(ProjectSettings::get_global(cx).package_manager))
-            .log_err();
-    })
-    .detach();
-    let node_runtime = NodeRuntime::new(
-        None,
-        watch::channel(Some(NodeBinaryOptions {
-            allow_path_lookup: true,
-        }))
-        .1,
-    );
-    let node_runtime =
-        PackageManagerRuntime::new(node_runtime, client.http_client(), package_manager_rx);
+    let managed_resources = cx.new(|cx| {
+        ManagedResourceStore::new(
+            cx.global::<SettingsStore>()
+                .raw_default_settings()
+                .experimental
+                .permissions
+                .clone()
+                .unwrap_or_default()
+                .into(),
+            |_, _| gpui::Task::ready(managed_resources::ResourcePermission::Denied),
+        )
+    });
 
     let extension_host_proxy = ExtensionHostProxy::global(cx);
 
@@ -101,7 +94,7 @@ pub fn init(cx: &mut App) -> EpAppState {
     language_model::init(cx);
     RefreshLlmTokenListener::register(client.clone(), user_store.clone(), cx);
     language_models::init(user_store.clone(), client.clone(), cx);
-    languages::init(languages.clone(), fs.clone(), node_runtime.clone(), cx);
+    languages::init(languages.clone(), fs.clone(), managed_resources.clone(), cx);
     prompt_store::init(cx);
     terminal_view::init(cx);
 
@@ -110,6 +103,6 @@ pub fn init(cx: &mut App) -> EpAppState {
         client,
         user_store,
         fs,
-        node_runtime,
+        managed_resources,
     }
 }

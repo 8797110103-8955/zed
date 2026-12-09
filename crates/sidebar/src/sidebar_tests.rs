@@ -1193,10 +1193,13 @@ async fn start_remote_project(
     let headless = server_cx.new(|cx| {
         remote_server::HeadlessProject::new(
             remote_server::HeadlessAppState {
-                session: server_session,
+                session: server_session.clone(),
                 fs,
                 http_client: Arc::new(http_client::BlockedHttpClient),
-                node_runtime: node_runtime::PackageManagerRuntime::unavailable(),
+                managed_resources: remote_server::HeadlessProject::create_managed_resources(
+                    server_session,
+                    cx,
+                ),
                 languages: Arc::new(language::LanguageRegistry::new(server_executor.clone())),
                 extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -1217,7 +1220,7 @@ async fn start_remote_project(
         project::Project::remote(
             remote_client,
             project_client,
-            node_runtime::PackageManagerRuntime::unavailable(),
+            app_state.managed_resources.clone(),
             user_store,
             app_state.languages.clone(),
             app_state.fs.clone(),
@@ -16678,10 +16681,13 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
     let _headless = server_cx.new(|cx| {
         remote_server::HeadlessProject::new(
             remote_server::HeadlessAppState {
-                session: server_session,
+                session: server_session.clone(),
                 fs: server_fs.clone(),
                 http_client: Arc::new(http_client::BlockedHttpClient),
-                node_runtime: node_runtime::PackageManagerRuntime::unavailable(),
+                managed_resources: remote_server::HeadlessProject::create_managed_resources(
+                    server_session,
+                    cx,
+                ),
                 languages: Arc::new(language::LanguageRegistry::new(server_executor.clone())),
                 extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -16703,7 +16709,7 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
         project::Project::remote(
             remote_client,
             project_client,
-            node_runtime::PackageManagerRuntime::unavailable(),
+            app_state.managed_resources.clone(),
             user_store,
             app_state.languages.clone(),
             app_state.fs.clone(),
@@ -16845,10 +16851,13 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
     let _headless_2 = server_cx.new(|cx| {
         remote_server::HeadlessProject::new(
             remote_server::HeadlessAppState {
-                session: server_session_2,
+                session: server_session_2.clone(),
                 fs: server_fs.clone(),
                 http_client: Arc::new(http_client::BlockedHttpClient),
-                node_runtime: node_runtime::PackageManagerRuntime::unavailable(),
+                managed_resources: remote_server::HeadlessProject::create_managed_resources(
+                    server_session_2,
+                    cx,
+                ),
                 languages: Arc::new(language::LanguageRegistry::new(server_executor.clone())),
                 extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),
@@ -18465,10 +18474,13 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
     let _headless = server_cx.new(|cx| {
         remote_server::HeadlessProject::new(
             remote_server::HeadlessAppState {
-                session: server_session,
+                session: server_session.clone(),
                 fs: server_fs.clone(),
                 http_client: Arc::new(http_client::BlockedHttpClient),
-                node_runtime: node_runtime::PackageManagerRuntime::unavailable(),
+                managed_resources: remote_server::HeadlessProject::create_managed_resources(
+                    server_session,
+                    cx,
+                ),
                 languages: Arc::new(language::LanguageRegistry::new(server_executor)),
                 extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),

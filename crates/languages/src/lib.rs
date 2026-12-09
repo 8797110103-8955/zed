@@ -1,6 +1,6 @@
 use futures::FutureExt as _;
 use gpui::{App, SharedString, UpdateGlobal};
-use node_runtime::PackageManagerRuntime;
+use managed_resources::ManagedResourceStore;
 use project::Fs;
 use python::PyprojectTomlManifestProvider;
 use rust::CargoManifestProvider;
@@ -22,6 +22,7 @@ mod cpp;
 mod css;
 mod go;
 mod json;
+mod npm;
 mod package_json;
 mod python;
 mod rust;
@@ -53,7 +54,7 @@ pub static LANGUAGE_GIT_COMMIT: std::sync::LazyLock<Arc<Language>> =
 pub fn init(
     languages: Arc<LanguageRegistry>,
     fs: Arc<dyn Fs>,
-    node: PackageManagerRuntime,
+    node: gpui::Entity<ManagedResourceStore>,
     cx: &mut App,
 ) {
     init_with_task_detection(languages, fs, node, true, cx);
@@ -62,7 +63,7 @@ pub fn init(
 pub fn init_remote(
     languages: Arc<LanguageRegistry>,
     fs: Arc<dyn Fs>,
-    node: PackageManagerRuntime,
+    node: gpui::Entity<ManagedResourceStore>,
     cx: &mut App,
 ) {
     init_with_task_detection(languages, fs, node, false, cx);
@@ -71,7 +72,7 @@ pub fn init_remote(
 fn init_with_task_detection(
     languages: Arc<LanguageRegistry>,
     fs: Arc<dyn Fs>,
-    node: PackageManagerRuntime,
+    node: gpui::Entity<ManagedResourceStore>,
     defer_package_manager_detection: bool,
     cx: &mut App,
 ) {

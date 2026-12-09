@@ -201,6 +201,7 @@ pub(crate) async fn run_tool_command(invocation: ToolCommand) -> Result<Output> 
     command
         .args(&invocation.args)
         .envs(&invocation.env)
+        .kill_on_drop(true)
         .current_dir(&invocation.current_dir);
     let output = command
         .output()

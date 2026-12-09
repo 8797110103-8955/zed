@@ -12,7 +12,25 @@ use anyhow::{Result, bail};
 use futures::{FutureExt as _, channel::oneshot, future::Shared};
 use semver::Version;
 use smol::lock::Mutex;
+
+#[cfg(all(test, unix))]
+mod system_node_tests;
+
+use anyhow::Context as _;
+use managed_resources::{
+    AuthorizeResourceCommand, ManagedResource, ManagedResourceCommand, NpmResourceId,
+    ResourceAcquisition, ResourceCommand, ResourceId, ShellEnvironmentLoaded,
+};
+pub use managed_resources::{
+    InstallNpmPackages, LatestNpmPackageVersion, NodeBinaryPath, RunNpmSubcommand,
+};
+pub use settings::NpmCommandKind;
+
+pub struct TaskPackageManager(pub PackageManagerRuntime);
+
+impl gpui::Global for TaskPackageManager {}
 use std::{
+    collections::HashMap,
     env,
     ffi::{OsStr, OsString},
     fmt::Display,
@@ -26,6 +44,345 @@ use util::ResultExt;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NodeBinaryOptions {
     pub allow_path_lookup: bool,
+}
+
+#[derive(Clone)]
+pub struct Npm {
+    runtime: PackageManagerRuntime,
+    options: NodeBinaryOptions,
+    node_path: Option<PathBuf>,
+    npm_path: Option<PathBuf>,
+    preference: PackageManager,
+}
+
+pub struct NpmContext {
+    http: Arc<dyn http_client::HttpClient>,
+    options: NodeBinaryOptions,
+    node_path: Option<PathBuf>,
+    npm_path: Option<PathBuf>,
+    preference: PackageManager,
+}
+
+impl ManagedResource for Npm {
+    type Key = String;
+    type Context = NpmContext;
+    type CommandKind = NpmCommandKind;
+
+    fn context(cx: &mut gpui::App) -> gpui::Task<Result<std::rc::Rc<NpmContext>>> {
+        let content = cx.global::<settings::SettingsStore>().merged_settings();
+        let mut preference = match content.package_manager.unwrap_or_default() {
+            settings::PackageManager::Auto => PackageManager::Auto,
+            settings::PackageManager::Pnpm => PackageManager::Pnpm,
+            settings::PackageManager::Vp => PackageManager::Vp,
+            settings::PackageManager::Bun => PackageManager::Bun,
+            settings::PackageManager::Npm => PackageManager::Npm,
+            settings::PackageManager::Yarn => PackageManager::Yarn,
+        };
+        let settings = content.node.clone().unwrap_or_default();
+        let options = NodeBinaryOptions {
+            allow_path_lookup: !settings.ignore_system_version.unwrap_or(false),
+        };
+        let node_path = settings
+            .path
+            .as_ref()
+            .map(|path| PathBuf::from(shellexpand::tilde(path).as_ref()));
+        let npm_path = settings
+            .npm_path
+            .as_ref()
+            .map(|path| PathBuf::from(shellexpand::tilde(path).as_ref()));
+        if npm_path.is_some() && preference == PackageManager::Auto {
+            preference = PackageManager::Npm;
+        }
+        let http = cx.http_client();
+        let shell_env_loaded = cx.default_global::<ShellEnvironmentLoaded>().0.clone();
+        cx.spawn(async move |_| {
+            if options.allow_path_lookup && node_path.is_none() {
+                shell_env_loaded.await;
+            }
+            Ok(std::rc::Rc::new(NpmContext {
+                http,
+                options,
+                node_path,
+                npm_path,
+                preference,
+            }))
+        })
+    }
+
+    fn id(key: &Self::Key) -> ResourceId {
+        ResourceId::Npm {
+            payload: NpmResourceId { name: key.clone() },
+        }
+    }
+
+    fn is_current(&self, context: &NpmContext) -> bool {
+        self.options == context.options
+            && self.node_path == context.node_path
+            && self.npm_path == context.npm_path
+            && self.preference == context.preference
+    }
+
+    async fn obtain(
+        _: &Self::Key,
+        context: &NpmContext,
+        _: AuthorizeResourceCommand,
+    ) -> Result<ResourceAcquisition<Self>> {
+        // FORK: Node.js comes from an existing system installation.
+        let node_path = context.node_path.clone();
+        let allow_path_lookup = context.options.allow_path_lookup;
+        let system_node = if let Some(path) = node_path {
+            SystemNodeRuntime::new(path).await?
+        } else if allow_path_lookup {
+            SystemNodeRuntime::detect()
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))
+                .context("Using the system Node.js installation")?
+        } else {
+            bail!("No Node.js path was configured and searching PATH is disabled");
+        };
+        let runtime = NodeRuntime::new(None, watch::channel(Some(context.options.clone())).1);
+        {
+            let mut state = runtime.0.lock().await;
+            state.instance = Some(Box::new(system_node));
+            state.last_options = Some(context.options.clone());
+        }
+        let runtime = PackageManagerRuntime::new(
+            runtime,
+            context.http.clone(),
+            watch::channel(Some(context.preference)).1,
+        )
+        .with_npm_path(context.npm_path.clone());
+        Ok(ResourceAcquisition::Ready {
+            resource: Self {
+                runtime,
+                options: context.options.clone(),
+                node_path: context.node_path.clone(),
+                npm_path: context.npm_path.clone(),
+                preference: context.preference,
+            },
+            action: None,
+        })
+    }
+}
+
+impl ManagedResourceCommand<Npm> for NodeBinaryPath {
+    type Output = Result<PathBuf>;
+
+    fn command_kind(&self) -> NpmCommandKind {
+        NpmCommandKind::BinaryPath
+    }
+
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::NodeBinaryPath(self.clone())
+    }
+
+    async fn run(self, npm: &Npm, _: &gpui::BackgroundExecutor) -> Self::Output {
+        npm.runtime.binary_path().await
+    }
+}
+
+impl ManagedResourceCommand<Npm> for LatestNpmPackageVersion {
+    type Output = Result<Version>;
+
+    fn command_kind(&self) -> NpmCommandKind {
+        NpmCommandKind::LatestVersion
+    }
+
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::LatestNpmPackageVersion(self.clone())
+    }
+
+    async fn prepare(&self, npm: &Npm, authorize_command: AuthorizeResourceCommand) -> Result<()> {
+        npm.runtime
+            .prepare_managed_tool(None, authorize_command)
+            .await
+    }
+
+    async fn run(self, npm: &Npm, _: &gpui::BackgroundExecutor) -> Self::Output {
+        npm.runtime
+            .package_manager_latest_version_with_requirement(
+                &self.package,
+                self.requirement.as_ref(),
+            )
+            .await
+    }
+}
+
+pub struct NpmPackageInfo(pub String);
+
+impl ManagedResourceCommand<Npm> for NpmPackageInfo {
+    type Output = Result<PackageInfo>;
+
+    fn command_kind(&self) -> NpmCommandKind {
+        NpmCommandKind::LatestVersion
+    }
+
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::NpmPackageInfo {
+            package: self.0.clone(),
+        }
+    }
+
+    async fn prepare(&self, npm: &Npm, authorize_command: AuthorizeResourceCommand) -> Result<()> {
+        npm.runtime
+            .prepare_managed_tool(None, authorize_command)
+            .await
+    }
+
+    async fn run(self, npm: &Npm, _: &gpui::BackgroundExecutor) -> Self::Output {
+        npm.runtime.package_manager_package_info(&self.0).await
+    }
+}
+
+impl Npm {
+    fn system_npm_path(&self) -> PathBuf {
+        self.npm_path.clone().unwrap_or_else(|| {
+            self.node_path
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(Path::new(""))
+                .join("npm")
+        })
+    }
+
+    pub async fn installed_package_version(
+        &self,
+        directory: &Path,
+        package: &str,
+    ) -> Result<Option<Version>> {
+        self.runtime
+            .package_manager_installed_version(directory, package)
+            .await
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct NpmProjectEnvironment {
+    pub directory: Option<PathBuf>,
+    pub variables: HashMap<String, String>,
+}
+
+impl NpmProjectEnvironment {
+    pub fn command<Command>(
+        &self,
+        command: Command,
+    ) -> impl ManagedResourceCommand<Npm, Output = Command::Output> + Send
+    where
+        Command: ManagedResourceCommand<Npm> + Send,
+    {
+        ScopedNpmCommand {
+            command,
+            project: self.clone(),
+        }
+    }
+
+    fn scope(&self, resource: &Npm) -> Npm {
+        let mut npm = resource.clone();
+        if let Some(directory) = &self.directory {
+            npm.runtime = npm.runtime.for_project(directory);
+        }
+        npm.runtime = npm.runtime.with_environment(self.variables.clone());
+        npm
+    }
+}
+
+struct ScopedNpmCommand<Command> {
+    command: Command,
+    project: NpmProjectEnvironment,
+}
+
+impl<Command: ManagedResourceCommand<Npm>> ManagedResourceCommand<Npm>
+    for ScopedNpmCommand<Command>
+{
+    type Output = Command::Output;
+
+    fn command_kind(&self) -> NpmCommandKind {
+        self.command.command_kind()
+    }
+
+    fn permission_command(&self) -> ResourceCommand {
+        self.command.permission_command()
+    }
+
+    async fn prepare(&self, npm: &Npm, authorize_command: AuthorizeResourceCommand) -> Result<()> {
+        self.command
+            .prepare(&self.project.scope(npm), authorize_command)
+            .await
+    }
+
+    async fn run(self, npm: &Npm, executor: &gpui::BackgroundExecutor) -> Self::Output {
+        self.command.run(&self.project.scope(npm), executor).await
+    }
+}
+
+impl ManagedResourceCommand<Npm> for InstallNpmPackages {
+    type Output = Result<()>;
+
+    fn command_kind(&self) -> NpmCommandKind {
+        NpmCommandKind::Install
+    }
+
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::InstallNpmPackages(self.clone())
+    }
+
+    async fn prepare(&self, npm: &Npm, authorize_command: AuthorizeResourceCommand) -> Result<()> {
+        if self.packages.is_empty() {
+            return Ok(());
+        }
+        npm.runtime
+            .prepare_managed_tool(Some(&self.directory), authorize_command)
+            .await
+    }
+
+    async fn run(self, npm: &Npm, _: &gpui::BackgroundExecutor) -> Self::Output {
+        if let [(name, version)] = self.packages.as_slice()
+            && let Ok(version) = Version::parse(version)
+        {
+            return npm
+                .runtime
+                .package_manager_install_exact_version(&self.directory, name, &version)
+                .await;
+        }
+        let packages = self
+            .packages
+            .iter()
+            .map(|(name, version)| (name.as_str(), version.as_str()))
+            .collect::<Vec<_>>();
+        npm.runtime
+            .package_manager_install_packages(&self.directory, &packages)
+            .await
+    }
+}
+
+impl ManagedResourceCommand<Npm> for RunNpmSubcommand {
+    type Output = Result<Output>;
+
+    fn command_kind(&self) -> NpmCommandKind {
+        self.permission_command().kind()
+    }
+
+    fn permission_command(&self) -> ResourceCommand {
+        ResourceCommand::RunNpmSubcommand(self.clone())
+    }
+
+    async fn run(self, npm: &Npm, executor: &gpui::BackgroundExecutor) -> Self::Output {
+        let runtime = npm.runtime.clone();
+        let npm_path = npm.system_npm_path();
+        executor
+            .spawn(async move {
+                let arguments = self.args.iter().map(String::as_str).collect::<Vec<_>>();
+                runtime
+                    .run_system_npm(
+                        &npm_path,
+                        self.directory.as_deref(),
+                        &self.subcommand,
+                        &arguments,
+                    )
+                    .await
+            })
+            .await
+    }
 }
 
 #[derive(Clone)]
@@ -314,7 +671,7 @@ fn check_node_version(
 }
 
 #[derive(Debug, Clone)]
-pub struct SystemNodeRuntime {
+struct SystemNodeRuntime {
     node: PathBuf,
 }
 impl SystemNodeRuntime {
@@ -356,7 +713,7 @@ impl NodeRuntimeTrait for SystemNodeRuntime {
     }
 }
 #[derive(Clone)]
-pub struct UnavailableNodeRuntime {
+struct UnavailableNodeRuntime {
     error_message: Arc<String>,
 }
 impl NodeRuntimeTrait for UnavailableNodeRuntime {
