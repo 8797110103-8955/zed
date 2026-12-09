@@ -194,6 +194,7 @@ pub(super) async fn cached_project_package_manager(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn detects_workspace_managers_and_stops_at_repository_boundaries() -> Result<()> {
@@ -275,13 +276,19 @@ mod tests {
                 detect_package_manager_on_disk(directory.path()).await?,
                 PackageManager::Auto
             );
-            for manager in PackageManager::INSTALLABLE {
+            for (index, manager) in PackageManager::INSTALLABLE.into_iter().enumerate() {
                 std::fs::write(
                     &manifest,
                     serde_json::to_vec(
                         &serde_json::json!({"packageManager":format!("{}@1", manager.name())}),
                     )?,
                 )?;
+                // Equal-length rewrites can share a modification timestamp on disk.
+                let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(2 * index as u64);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&manifest)?
+                    .set_modified(modified)?;
                 assert_eq!(
                     detect_package_manager_on_disk(directory.path()).await?,
                     manager

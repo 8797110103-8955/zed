@@ -1685,8 +1685,7 @@ impl GitPanel {
                 | LanguageModelEvent::DefaultModelChanged
                 | LanguageModelEvent::ProviderStateChanged(_)
                 | LanguageModelEvent::AddedProvider(_)
-                | LanguageModelEvent::RemovedProvider(_)
-                | LanguageModelEvent::ProvidersChanged => {
+                | LanguageModelEvent::RemovedProvider(_) => {
                     cx.notify();
                 }
                 _ => {}

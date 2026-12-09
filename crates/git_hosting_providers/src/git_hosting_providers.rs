@@ -88,21 +88,6 @@ mod tests {
     use git::{BuildCommitPermalinkParams, GitHostingProvider};
     use pretty_assertions::assert_eq;
 
-    fn self_hosted_provider(
-        kind: &str,
-        remote: &str,
-    ) -> Result<Arc<dyn GitHostingProvider + Send + Sync>> {
-        Ok(match kind {
-            "gitlab" => Arc::new(Gitlab::from_remote_url(remote)?),
-            "github" => Arc::new(Github::from_remote_url(remote)?),
-            "forgejo" => Arc::new(Forgejo::from_remote_url(remote)?),
-            "gitea" => Arc::new(Gitea::from_remote_url(remote)?),
-            "bitbucket" => Arc::new(Bitbucket::from_remote_url(remote)?),
-            "sourcehut" => Arc::new(SourceHut::from_remote_url(remote)?),
-            _ => anyhow::bail!("unknown provider {kind}"),
-        })
-    }
-
     #[test]
     fn test_self_hosted_web_origins() -> Result<()> {
         for kind in [
