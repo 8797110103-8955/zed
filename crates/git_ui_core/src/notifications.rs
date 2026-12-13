@@ -44,6 +44,12 @@ fn is_non_fast_forward_error(error_message: &str) -> bool {
 fn git_error_toast_title(action: &str, message: &str) -> String {
     if action == "push" && is_non_fast_forward_error(message) {
         "Push rejected: fetch and integrate remote changes before pushing again".to_string()
+    } else if action == "pull"
+        && message
+            .contains("Your local changes to the following files would be overwritten by merge")
+    {
+        // FORK: Git reports this case through stderr without a distinct exit code.
+        "Pull blocked by local changes. Stash them and retry.".to_string()
     } else {
         format!("git {action} failed")
     }
@@ -182,6 +188,22 @@ mod tests {
             hint: See the 'Note about fast-forwards' in 'git push --help' for details.
         ";
         assert!(is_non_fast_forward_error(error));
+    }
+
+    #[test]
+    fn test_pull_error_suggests_stashing_local_changes() {
+        let message = "error: Your local changes to the following files would be overwritten by merge:\n\
+                       \tREADME.md\n\
+                       Please commit your changes or stash them before you merge.\n\
+                       Aborting";
+        assert_eq!(
+            git_error_toast_title("pull", message),
+            "Pull blocked by local changes. Stash them and retry."
+        );
+        assert_eq!(
+            git_error_toast_title("pull", "fatal: Could not read from remote repository."),
+            "git pull failed"
+        );
     }
 
     #[test]

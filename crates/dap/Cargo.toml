@@ -54,6 +54,7 @@ util.workspace = true
 
 [dev-dependencies]
 async-pipe.workspace = true
+ctor.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
 task = { workspace = true, features = ["test-support"] }

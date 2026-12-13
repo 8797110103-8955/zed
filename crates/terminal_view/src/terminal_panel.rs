@@ -38,7 +38,6 @@ use workspace::{
 };
 
 use anyhow::{Result, anyhow};
-use zed_actions::assistant::InlineAssist;
 
 const TERMINAL_PANEL_KEY: &str = "TerminalPanel";
 
@@ -85,7 +84,6 @@ pub struct TerminalPanel {
     restoring: bool,
     _restoration: Task<()>,
     deferred_tasks: HashMap<TaskId, Task<()>>,
-    assistant_enabled: bool,
     active: bool,
 }
 
@@ -105,18 +103,10 @@ impl TerminalPanel {
             restoring: false,
             _restoration: Task::ready(()),
             deferred_tasks: HashMap::default(),
-            assistant_enabled: false,
             active: false,
         };
         terminal_panel.apply_tab_bar_buttons(&terminal_panel.active_pane, cx);
         terminal_panel
-    }
-
-    pub fn set_assistant_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.assistant_enabled = enabled;
-        for pane in self.center.panes() {
-            self.apply_tab_bar_buttons(pane, cx);
-        }
     }
 
     pub(crate) fn apply_tab_bar_buttons(
@@ -124,7 +114,6 @@ impl TerminalPanel {
         terminal_pane: &Entity<Pane>,
         cx: &mut Context<Self>,
     ) {
-        let assistant_enabled = self.assistant_enabled;
         terminal_pane.update(cx, |pane, cx| {
             pane.set_render_tab_bar_buttons(cx, move |pane, window, cx| {
                 let split_context = pane
@@ -140,6 +129,7 @@ impl TerminalPanel {
                 }
                 let focus_handle = pane.focus_handle(cx);
                 let right_children = h_flex()
+                    .debug_selector(|| "terminal-tab-bar-buttons".into())
                     .gap(DynamicSpacing::Base02.rems(cx))
                     .child(
                         PopoverMenu::new("terminal-tab-bar-popover-menu")
@@ -169,11 +159,6 @@ impl TerminalPanel {
                                 Some(menu)
                             }),
                     )
-                    .when(assistant_enabled, |this| {
-                        this.when_some(split_context.clone(), |this, focus_handle| {
-                            this.child(InlineAssistTabBarButton { focus_handle })
-                        })
-                    })
                     .child(
                         PopoverMenu::new("terminal-pane-tab-bar-split")
                             .trigger_with_tooltip(
@@ -1214,10 +1199,6 @@ impl TerminalPanel {
         self.active_pane.read(cx).items_len() == 0 && self.pending_terminals_to_add == 0
     }
 
-    pub fn assistant_enabled(&self) -> bool {
-        self.assistant_enabled
-    }
-
     /// Returns all panes in the terminal panel.
     pub fn panes(&self) -> Vec<&Entity<Pane>> {
         self.center.panes()
@@ -1885,28 +1866,6 @@ impl workspace::TerminalProvider for TerminalProvider {
                 Err(e) => Some(Err(e)),
             }
         })
-    }
-}
-
-#[derive(IntoElement)]
-struct InlineAssistTabBarButton {
-    focus_handle: FocusHandle,
-}
-
-impl RenderOnce for InlineAssistTabBarButton {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let focus_handle = self.focus_handle;
-        IconButton::new("terminal_inline_assistant", IconName::ZedAssistant)
-            .icon_size(IconSize::Small)
-            .on_click({
-                let focus_handle = focus_handle.clone();
-                move |_, window, cx| {
-                    focus_handle.dispatch_action(&InlineAssist::default(), window, cx);
-                }
-            })
-            .tooltip(move |_window, cx| {
-                Tooltip::for_action_in("Inline Assist", &InlineAssist::default(), &focus_handle, cx)
-            })
     }
 }
 
@@ -2869,6 +2828,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_terminal_tab_bar_buttons_show_on_pane_hover(cx: &mut TestAppContext) {
+        const TAB_BAR_BUTTONS: &str = "terminal-tab-bar-buttons";
+
         cx.executor().allow_parking();
         init_test(cx);
 
@@ -2884,7 +2845,6 @@ mod tests {
             .expect("editor focus should be available");
         let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
 
-        terminal_panel.update(cx, |panel, cx| panel.set_assistant_enabled(true, cx));
         let terminal = terminal_panel
             .update_in(cx, |panel, window, cx| {
                 panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
@@ -2897,60 +2857,19 @@ mod tests {
         let outside_terminal = gpui::point(gpui::px(10.), gpui::px(10.));
         cx.simulate_mouse_move(outside_terminal, None, Modifiers::default());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("ICON-ZedAssistant").is_none());
+        assert!(cx.debug_bounds(TAB_BAR_BUTTONS).is_none());
 
         let terminal_center = terminal.read_with(cx, |terminal, _| {
             terminal.last_content().terminal_bounds.bounds.center()
         });
         cx.simulate_mouse_move(terminal_center, None, Modifiers::default());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("ICON-ZedAssistant").is_some());
+        assert!(cx.debug_bounds(TAB_BAR_BUTTONS).is_some());
         cx.update(|window, cx| assert!(editor_focus.contains_focused(window, cx)));
 
         cx.simulate_mouse_move(outside_terminal, None, Modifiers::default());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("ICON-ZedAssistant").is_none());
-    }
-
-    #[gpui::test]
-    async fn test_inline_assist_tooltip_shows_keybinding_of_active_terminal(
-        cx: &mut TestAppContext,
-    ) {
-        cx.executor().allow_parking();
-        init_test(cx);
-
-        cx.update(|cx| {
-            cx.bind_keys([gpui::KeyBinding::new(
-                "ctrl-enter",
-                InlineAssist::default(),
-                Some("Terminal"),
-            )])
-        });
-
-        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
-        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
-
-        terminal_panel.update(cx, |panel, cx| panel.set_assistant_enabled(true, cx));
-        terminal_panel
-            .update_in(cx, |panel, window, cx| {
-                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
-            })
-            .await
-            .unwrap();
-        cx.run_until_parked();
-
-        let button_bounds = cx
-            .debug_bounds("ICON-ZedAssistant")
-            .expect("inline assist button should be rendered in the terminal tab bar");
-        cx.simulate_mouse_move(button_bounds.center(), None, Modifiers::default());
-
-        cx.executor().advance_clock(Duration::from_millis(600));
-        cx.run_until_parked();
-
-        assert!(
-            cx.debug_bounds("KEY_BINDING-enter").is_some(),
-            "tooltip should show the InlineAssist keybinding resolved in the terminal's context"
-        );
+        assert!(cx.debug_bounds(TAB_BAR_BUTTONS).is_none());
     }
 
     // On Windows `echo` is a shell builtin rather than an executable, so spawning it directly fails.
