@@ -4,7 +4,7 @@ use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::BackgroundExecutor;
 
 pub struct FuzzyVersionMatches {
-    candidates: Arc<[StringMatchCandidate]>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     matches: Vec<StringMatch>,
     selected_index: usize,
 }
@@ -23,7 +23,7 @@ impl FuzzyVersionMatches {
             });
         }
         Self {
-            candidates: candidates.into(),
+            candidates: Arc::new(candidates),
             matches,
             selected_index: 0,
         }
@@ -53,12 +53,12 @@ impl FuzzyVersionMatches {
         let candidates = self.candidates.clone();
         async move {
             fuzzy::match_strings(
-                &candidates,
+                candidates,
                 &query,
                 false,
                 true,
                 100,
-                &Default::default(),
+                Default::default(),
                 executor,
             )
             .await

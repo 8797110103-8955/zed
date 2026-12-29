@@ -54,7 +54,12 @@ impl SvgPreviewImage {
         let parsed = renderer.parse_svg(source)?;
         // GPUI's ParsedSvg does not expose dimensions. Layout needs the
         // intrinsic size independently of the current raster resolution.
-        let dimensions = usvg::Tree::from_data(source, &usvg::Options::default())?.size();
+        let dimensions = usvg::Tree::from_data(
+            source,
+            &usvg::Options::default(),
+            &usvg::Resolvers::default(),
+        )?
+        .size();
         let document = Arc::new(SvgDocument {
             parsed,
             size: size(dimensions.width(), dimensions.height()),
@@ -429,6 +434,7 @@ mod tests {
     use gpui::TestAppContext;
     use project::Project;
     use settings::SettingsStore;
+    use workspace::Workspace;
 
     use super::*;
 
